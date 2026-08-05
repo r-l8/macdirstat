@@ -23,4 +23,5 @@ Cargo.lock
 target/
 benches/
 CLAUDE.md
+packaging/
 
