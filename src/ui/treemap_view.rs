@@ -133,7 +133,7 @@ pub fn show(
             painter.rect_stroke(
                 r,
                 0.0,
-                egui::Stroke::new(2.0, Color32::WHITE),
+                egui::Stroke::new(2.0_f32, Color32::WHITE),
                 egui::StrokeKind::Outside,
             );
         }
