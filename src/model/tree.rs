@@ -32,6 +32,10 @@ pub struct FileNode {
     pub file_count: u64,
     /// Cached directory count (0 for files, 1 + sum of children for dirs).
     pub dir_count: u64,
+    /// Deleted since an earlier scan this session; such nodes have size/counts of 0.
+    pub deleted: bool,
+    /// Bytes of deleted entries in this subtree (a deleted node's own bytes live here).
+    pub deleted_size: u64,
 }
 
 impl FileNode {
@@ -53,16 +57,21 @@ impl FileNode {
         Some(node)
     }
 
-    /// Remove the child at `index` from this node's children, updating size and counts.
-    /// Returns the removed child.
-    pub fn remove_child(&mut self, index: usize) -> FileNode {
-        let mut children = std::mem::take(&mut self.children).into_vec();
-        let removed = children.remove(index);
-        self.size = self.size.saturating_sub(removed.size);
-        self.file_count = self.file_count.saturating_sub(removed.file_count);
-        self.dir_count = self.dir_count.saturating_sub(removed.dir_count);
-        self.children = children.into();
-        removed
+    /// Treemap weight: live plus deleted bytes.
+    pub fn weight(&self) -> u64 {
+        self.size + self.deleted_size
+    }
+
+    /// Mark this subtree deleted, moving its live bytes into `deleted_size`.
+    fn mark_deleted(&mut self) {
+        self.deleted = true;
+        self.deleted_size += self.size;
+        self.size = 0;
+        self.file_count = 0;
+        self.dir_count = 0;
+        for child in self.children.iter_mut() {
+            child.mark_deleted();
+        }
     }
 }
 
@@ -130,75 +139,57 @@ impl FileTree {
         Some(fs_path)
     }
 
-    /// Remove the node at the given index path from the tree, updating all ancestor sizes/counts.
-    /// Returns the removed node, or None if the path is invalid.
-    pub fn remove_at_path(&mut self, path: &[usize]) -> Option<FileNode> {
-        let (&child_idx, parent_path) = path.split_last()?;
-
-        // Navigate to the parent
+    /// Mark the node at `path` deleted, moving its bytes to `deleted_size` on it and
+    /// all ancestors. Treemap weights are unchanged, so the layout stays put.
+    pub fn mark_deleted_at_path(&mut self, path: &[usize]) {
+        let Some(target) = self.root.resolve_path(path) else {
+            return;
+        };
+        let (size, files, dirs) = (target.size, target.file_count, target.dir_count);
         let mut node = &mut self.root;
-        for &idx in parent_path {
-            node = node.children.get_mut(idx)?;
+        for &idx in path {
+            node.size = node.size.saturating_sub(size);
+            node.deleted_size += size;
+            node.file_count = node.file_count.saturating_sub(files);
+            node.dir_count = node.dir_count.saturating_sub(dirs);
+            node = &mut node.children[idx];
         }
-
-        if child_idx >= node.children.len() {
-            return None;
-        }
-
-        Some(node.remove_child(child_idx))
+        node.mark_deleted();
     }
 
-    /// Propagate a size/count reduction up the ancestor chain (excluding the node itself).
-    pub fn subtract_from_ancestors(
-        &mut self,
-        path: &[usize],
-        size: u64,
-        file_count: u64,
-        dir_count: u64,
-    ) {
-        // The direct parent is already updated by remove_child; update grandparents and above.
-        let mut node = &mut self.root;
-        // Update root
-        node.size = node.size.saturating_sub(size);
-        node.file_count = node.file_count.saturating_sub(file_count);
-        node.dir_count = node.dir_count.saturating_sub(dir_count);
-        // Update intermediate ancestors (not the direct parent, which remove_child handles)
-        if path.len() >= 2 {
-            for &idx in &path[..path.len() - 2] {
-                if let Some(child) = node.children.get_mut(idx) {
-                    child.size = child.size.saturating_sub(size);
-                    child.file_count = child.file_count.saturating_sub(file_count);
-                    child.dir_count = child.dir_count.saturating_sub(dir_count);
-                    node = child;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Rebuild extension statistics from the current tree.
-    pub fn rebuild_extensions(&mut self) {
-        let mut ext_map: HashMap<Box<str>, u64> = HashMap::new();
-        collect_extensions(&self.root, &mut ext_map);
-        let mut extensions: Vec<(Box<str>, u64)> = ext_map.into_iter().collect();
-        extensions.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        self.extensions = extensions;
+    /// Carry entries of `prev` missing from this scan over as deleted nodes.
+    pub fn merge_deleted(&mut self, prev: FileTree) {
+        merge_deleted(&mut self.root, prev.root);
     }
 }
 
-fn collect_extensions(node: &FileNode, map: &mut HashMap<Box<str>, u64>) {
-    if !node.is_dir {
-        let ext = node.extension();
-        if !ext.is_empty() {
-            *map.entry(ext.into()).or_default() += node.size;
-        } else {
-            *map.entry("(no ext)".into()).or_default() += node.size;
+/// Match `prev`'s children to `node`'s by name; unmatched ones become deleted children.
+fn merge_deleted(node: &mut FileNode, prev: FileNode) {
+    let mut children = std::mem::take(&mut node.children).into_vec();
+    let matches: Vec<Option<usize>> = {
+        let index: HashMap<&str, usize> = children
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (&*c.name, i))
+            .collect();
+        prev.children
+            .iter()
+            .map(|p| index.get(&*p.name).copied())
+            .collect()
+    };
+    for (mut old, m) in prev.children.into_vec().into_iter().zip(matches) {
+        match m {
+            Some(i) if children[i].is_dir && old.is_dir => merge_deleted(&mut children[i], old),
+            Some(_) => {}
+            None => {
+                old.mark_deleted();
+                children.push(old);
+            }
         }
     }
-    for child in node.children.iter() {
-        collect_extensions(child, map);
-    }
+    node.deleted_size = children.iter().map(|c| c.deleted_size).sum();
+    children.sort_unstable_by(|a, b| b.weight().cmp(&a.weight()));
+    node.children = children.into();
 }
 
 fn build_root_node(path: &Path) -> FileNode {
@@ -252,6 +243,8 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>) -> FileNode {
                 rect: treemap::Rect::new(),
                 file_count: 1,
                 dir_count: 0,
+                deleted: false,
+                deleted_size: 0,
             });
         }
     }
@@ -291,5 +284,7 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>) -> FileNode {
         rect: treemap::Rect::new(),
         file_count: total_file_count,
         dir_count: total_dir_count + 1,
+        deleted: false,
+        deleted_size: 0,
     }
 }

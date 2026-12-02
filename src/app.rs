@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
 
 use crate::format_size;
-use crate::model::color::ColorMap;
+use crate::model::color::{ColorMap, DELETED};
 use crate::model::tree::{FileTree, TreePath};
 use crate::ui;
 
@@ -16,7 +16,13 @@ pub struct App {
 
 enum AppState {
     WaitingForPicker { frames: u8 },
-    Scanning { path: PathBuf, start_time: Instant },
+    Scanning {
+        path: PathBuf,
+        start_time: Instant,
+        /// Previous tree of the same root, diffed against to mark deleted entries,
+        /// and its color map, kept so colors stay stable across rescans.
+        prev: Option<(FileTree, ColorMap)>,
+    },
     Loaded(Box<LoadedState>),
 }
 
@@ -28,6 +34,8 @@ struct LoadedState {
     cached_layout_rect: Option<egui::Rect>,
     treemap_texture: Option<egui::TextureHandle>,
     pending_scan: Option<PathBuf>,
+    /// Drop deleted entries on the pending scan instead of carrying them forward.
+    fresh_scan: bool,
 }
 
 impl App {
@@ -38,15 +46,16 @@ impl App {
             about_configured: false,
         };
         if let Some(path) = initial_path {
-            app.start_scan(PathBuf::from(path));
+            app.start_scan(PathBuf::from(path), None);
         }
         app
     }
 
-    fn start_scan(&mut self, path: PathBuf) {
+    fn start_scan(&mut self, path: PathBuf, prev: Option<(FileTree, ColorMap)>) {
         self.state = AppState::Scanning {
             path,
             start_time: Instant::now(),
+            prev,
         };
     }
 }
@@ -67,13 +76,25 @@ impl eframe::App for App {
 
         // Scanning is synchronous — blocks the UI thread
         if let AppState::Scanning {
-            ref path,
+            path,
             start_time,
-        } = self.state
+            prev,
+        } = &mut self.state
         {
-            let tree = FileTree::scan(path);
+            let mut tree = FileTree::scan(path);
             let scan_time_ms = start_time.elapsed().as_secs_f64() * 1000.0;
-            let color_map = ColorMap::from_extensions(&tree.extensions);
+            let color_map = match prev.take() {
+                Some((prev_tree, mut color_map)) => {
+                    tree.merge_deleted(prev_tree);
+                    color_map.extend(&tree.extensions);
+                    color_map
+                }
+                None => ColorMap::from_extensions(&tree.extensions),
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                "MacDirStat - {}",
+                path.display()
+            )));
             // cause the tree view to refresh
             ctx.data_mut(|d| d.clear());
             self.state = AppState::Loaded(Box::new(LoadedState {
@@ -84,6 +105,7 @@ impl eframe::App for App {
                 cached_layout_rect: None,
                 treemap_texture: None,
                 pending_scan: None,
+                fresh_scan: false,
             }));
         }
 
@@ -99,7 +121,7 @@ impl eframe::App for App {
                     *frames = u8::MAX;
                     let result = pick_folder_at_home();
                     if let Some(path) = result {
-                        self.start_scan(path);
+                        self.start_scan(path, None);
                     } else {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -122,14 +144,33 @@ impl eframe::App for App {
         // Handle ⌘O and pending scans from breadcrumb menu (outside the match
         // to avoid borrow conflicts with self.state).
         if let AppState::Loaded(loaded) = &mut self.state {
-            let cmd_o = ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command);
+            let (cmd_o, cmd_n) = ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                (
+                    i.key_pressed(egui::Key::O) && cmd,
+                    i.key_pressed(egui::Key::N) && cmd,
+                )
+            });
+            if cmd_n {
+                spawn_window(None);
+            }
             let path = if cmd_o {
                 pick_folder()
             } else {
                 loaded.pending_scan.take()
             };
             if let Some(path) = path {
-                self.start_scan(path);
+                // Rescanning the same root diffs against the old tree to mark deletions.
+                let keep = !loaded.fresh_scan && Path::new(&loaded.tree.root_path) == path;
+                let old = std::mem::replace(
+                    &mut self.state,
+                    AppState::WaitingForPicker { frames: u8::MAX },
+                );
+                let prev = match old {
+                    AppState::Loaded(l) if keep => Some((l.tree, l.color_map)),
+                    _ => None,
+                };
+                self.start_scan(path, prev);
             }
         }
     }
@@ -155,9 +196,22 @@ impl LoadedState {
                     format_size(self.tree.root.size),
                     self.scan_time_ms,
                 ));
+                let deleted_size = self.tree.root.deleted_size;
+                if deleted_size > 0 {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("{} Deleted", format_size(deleted_size)))
+                            .color(DELETED),
+                    );
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let has_selection = self.selected.is_some();
+                    // Deleted entries can't be deleted or revealed.
+                    let has_selection = self
+                        .selected
+                        .as_ref()
+                        .and_then(|p| self.tree.root.resolve_path(p))
+                        .is_some_and(|n| !n.deleted);
 
                     let trash_text = egui::RichText::new("\u{1F5D1}").color(if has_selection {
                         egui::Color32::from_rgb(220, 60, 60)
@@ -194,6 +248,10 @@ impl LoadedState {
                     let rescan_btn = ui.add(egui::Button::new("\u{1F504} Rescan"));
                     if rescan_btn.clicked() {
                         self.pending_scan = Some(PathBuf::from(&self.tree.root_path));
+                    }
+                    if deleted_size > 0 && ui.button("Fresh Scan").clicked() {
+                        self.pending_scan = Some(PathBuf::from(&self.tree.root_path));
+                        self.fresh_scan = true;
                     }
                 });
             });
@@ -290,6 +348,12 @@ impl LoadedState {
                             {
                                 *new_scan_path = Some(path);
                             }
+                            if ui.button("New Window").clicked() {
+                                spawn_window(None);
+                            }
+                            if ui.button("Duplicate Window").clicked() {
+                                spawn_window(Some(Path::new(&self.tree.root_path)));
+                            }
                             if segments.len() > 1 {
                                 ui.separator();
                                 let mut path = PathBuf::from("/");
@@ -323,22 +387,22 @@ struct DeleteTarget {
     fs_path: std::path::PathBuf,
     is_dir: bool,
     size: u64,
-    file_count: u64,
-    dir_count: u64,
 }
 
 impl DeleteTarget {
-    /// Resolve the selected node into a DeleteTarget, or None if the path is invalid.
+    /// Resolve the selected node into a DeleteTarget, or None if the path is
+    /// invalid or the node is already deleted.
     fn from_selection(tree: &FileTree, sel_path: &[usize]) -> Option<Self> {
         let fs_path = tree.build_fs_path(sel_path)?;
         let node = tree.root.resolve_path(sel_path)?;
+        if node.deleted {
+            return None;
+        }
         Some(Self {
             sel_path: sel_path.to_vec(),
             fs_path,
             is_dir: node.is_dir,
             size: node.size,
-            file_count: node.file_count,
-            dir_count: node.dir_count,
         })
     }
 
@@ -384,15 +448,7 @@ fn execute_delete(loaded: &mut LoadedState, target: &DeleteTarget) {
     };
     match result {
         Ok(()) => {
-            loaded.tree.subtract_from_ancestors(
-                &target.sel_path,
-                target.size,
-                target.file_count,
-                target.dir_count,
-            );
-            loaded.tree.remove_at_path(&target.sel_path);
-            loaded.tree.rebuild_extensions();
-            loaded.color_map = ColorMap::from_extensions(&loaded.tree.extensions);
+            loaded.tree.mark_deleted_at_path(&target.sel_path);
             loaded.selected = next_selection_after_delete(&loaded.tree.root, &target.sel_path);
             loaded.cached_layout_rect = None;
             loaded.treemap_texture = None;
@@ -421,30 +477,32 @@ fn show_empty_panes(ctx: &egui::Context) {
     egui::CentralPanel::default().show(ctx, |_ui| {});
 }
 
-/// After deleting the node at `deleted_path`, determine what to select next.
+/// After deleting the node at `deleted_path` (which stays as a deleted entry),
+/// select its next sibling, or keep it selected if it is the last one.
 fn next_selection_after_delete(
     root: &crate::model::tree::FileNode,
     deleted_path: &[usize],
 ) -> Option<TreePath> {
     let (&deleted_idx, parent_path) = deleted_path.split_last()?;
-
     let parent = root.resolve_path(parent_path)?;
-    let child_count = parent.children.len();
+    let mut path = deleted_path.to_vec();
+    if deleted_idx + 1 < parent.children.len() {
+        path[parent_path.len()] = deleted_idx + 1;
+    }
+    Some(path)
+}
 
-    if child_count == 0 {
-        if parent_path.is_empty() {
-            None
-        } else {
-            Some(parent_path.to_vec())
+/// Open another independent window by launching a new process of this binary.
+fn spawn_window(path: Option<&Path>) {
+    let result = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe).args(path).spawn()
+    });
+    match result {
+        // Reap the child when it exits so it doesn't linger as a zombie.
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
         }
-    } else if deleted_idx < child_count {
-        let mut path = parent_path.to_vec();
-        path.push(deleted_idx);
-        Some(path)
-    } else {
-        let mut path = parent_path.to_vec();
-        path.push(child_count - 1);
-        Some(path)
+        Err(e) => eprintln!("Failed to open new window: {}", e),
     }
 }
 

@@ -2,6 +2,9 @@ use egui::Color32;
 
 pub const PALETTE_BRIGHTNESS: f64 = 0.6;
 
+/// Color for entries deleted since an earlier scan.
+pub const DELETED: Color32 = Color32::from_rgb(220, 50, 50);
+
 // 18 distinct hues, all readable on light backgrounds.
 // Medium-dark, moderately saturated — good for tree text and cushion treemap base.
 const RAW_PALETTE: [(u8, u8, u8); 18] = [
@@ -148,6 +151,17 @@ impl ColorMap {
             map.insert(ext.clone(), (PALETTE_TEXT[idx], PALETTE_TREEMAP[idx]));
         }
         Self { map }
+    }
+
+    /// Give extensions not yet mapped the next palette slots, leaving existing ones as-is.
+    pub fn extend(&mut self, extensions: &[(Box<str>, u64)]) {
+        for (ext, _) in extensions {
+            if !self.map.contains_key(ext) {
+                let idx = self.map.len() % PALETTE_TEXT.len();
+                self.map
+                    .insert(ext.clone(), (PALETTE_TEXT[idx], PALETTE_TREEMAP[idx]));
+            }
+        }
     }
 
     /// Get readable text color for an extension (raw palette, good contrast on light backgrounds).

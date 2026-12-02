@@ -3,6 +3,7 @@ use std::cell::Cell;
 use egui::{Color32, Id, Rect, RichText, pos2, vec2};
 
 use crate::format_size;
+use crate::model::color::DELETED;
 use crate::model::tree::{FileNode, TreePath};
 
 const MAX_RENDERED_ITEMS: usize = 2000;
@@ -235,10 +236,12 @@ impl<'a> TreeCtx<'a> {
     /// Paint the size text at the right edge. Bold+black when selected.
     /// No background overlay — name text fading is handled at render time
     /// via foreground alpha (see `paint_name_faded`).
-    fn paint_size(&self, ui: &egui::Ui, y_center: f32, size: u64, is_selected: bool) {
-        let size_str = format_size(size);
+    fn paint_size(&self, ui: &egui::Ui, y_center: f32, node: &FileNode, is_selected: bool) {
+        let size_str = format_size(if node.deleted { node.deleted_size } else { node.size });
         let color = if is_selected {
             Color32::BLACK
+        } else if node.deleted {
+            DELETED
         } else {
             Color32::from_rgb(140, 140, 140)
         };
@@ -264,9 +267,18 @@ impl<'a> TreeCtx<'a> {
     /// Paint the name text with a foreground fade near the size column.
     /// Uses clipped painters to draw text strips with decreasing alpha,
     /// so the text fades out without any background overlay.
-    fn paint_name_faded(&self, ui: &egui::Ui, pos: egui::Pos2, name: &str, is_selected: bool) {
+    fn paint_name_faded(
+        &self,
+        ui: &egui::Ui,
+        pos: egui::Pos2,
+        name: &str,
+        is_selected: bool,
+        deleted: bool,
+    ) {
         let base_color = if is_selected {
             Color32::WHITE
+        } else if deleted {
+            DELETED
         } else {
             ui.visuals().text_color()
         };
@@ -430,8 +442,9 @@ impl<'a> TreeCtx<'a> {
                 pos2(name_x.get(), header_row_y + 10.0),
                 &name_owned,
                 is_sel,
+                node.deleted,
             );
-            self.paint_size(ui, header_row_y + 10.0, node.size, is_sel);
+            self.paint_size(ui, header_row_y + 10.0, node, is_sel);
         } else {
             self.paint_row_bg(ui, is_selected);
 
@@ -464,8 +477,9 @@ impl<'a> TreeCtx<'a> {
                 pos2(name_x.get(), y_before + 10.0),
                 display_name,
                 is_selected,
+                node.deleted,
             );
-            self.paint_size(ui, y_before + 10.0, node.size, is_selected);
+            self.paint_size(ui, y_before + 10.0, node, is_selected);
         }
     }
 }

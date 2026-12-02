@@ -2,7 +2,7 @@ use egui::{Color32, ColorImage, Rect, Sense, TextureHandle, TextureOptions, pos2
 use treemap::{MapItem, Mappable, TreemapLayout};
 
 use crate::format_size;
-use crate::model::color::{ColorMap, PALETTE_BRIGHTNESS};
+use crate::model::color::{ColorMap, DELETED, PALETTE_BRIGHTNESS};
 use crate::model::tree::{FileNode, FileTree, TreePath};
 
 /// Cushion surface coefficients: [a_x, a_y, c_x, c_y]
@@ -68,6 +68,7 @@ pub fn show(
 
         // Collect cushion leaves
         let mut leaves = Vec::new();
+        let mut deleted_rects = Vec::new();
         let surface = [0.0f64; 4];
         collect_cushion_leaves(
             &tree.root,
@@ -76,13 +77,14 @@ pub fn show(
             true,
             color_map,
             &mut leaves,
+            &mut deleted_rects,
         );
 
         // Render cushion texture
         let pw = w as usize;
         let ph = h as usize;
         if pw > 0 && ph > 0 {
-            let image = render_cushion_image(pw, ph, canvas, &leaves);
+            let image = render_cushion_image(pw, ph, canvas, &leaves, &deleted_rects);
             let texture = ui
                 .ctx()
                 .load_texture("treemap_cushion", image, TextureOptions::NEAREST);
@@ -117,7 +119,11 @@ pub fn show(
             && let Some(node) = resolve_path(&tree.root, &hover_path)
         {
             let full_path = build_path(&tree.root, &hover_path);
-            let tip = format!("{}\n{}", full_path, format_size(node.size));
+            let tip = if node.deleted {
+                format!("{}\n{} (deleted)", full_path, format_size(node.deleted_size))
+            } else {
+                format!("{}\n{}", full_path, format_size(node.size))
+            };
             egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), response.id.with("tip"), |ui| {
                 ui.label(tip);
             });
@@ -143,14 +149,14 @@ pub fn show(
 fn layout_node(node: &mut FileNode, bounds: treemap::Rect) {
     node.rect = bounds;
 
-    if node.children.is_empty() || node.size == 0 {
+    if node.children.is_empty() || node.weight() == 0 {
         return;
     }
 
     let mut items: Vec<MapItem> = node
         .children
         .iter()
-        .map(|c| MapItem::with_size(c.size as f64))
+        .map(|c| MapItem::with_size(c.weight() as f64))
         .collect();
 
     let layout = TreemapLayout::new();
@@ -182,6 +188,7 @@ fn collect_cushion_leaves(
     is_root: bool,
     color_map: &ColorMap,
     leaves: &mut Vec<CushionLeaf>,
+    deleted_rects: &mut Vec<treemap::Rect>,
 ) {
     // Add ridge for this node (skip root per WinDirStat)
     if !is_root {
@@ -189,8 +196,14 @@ fn collect_cushion_leaves(
     }
 
     if node.children.is_empty() {
-        // Leaf node
-        let color = color_map.get_treemap(node.extension());
+        // Leaf node; deleted ones are drawn in greyscale.
+        let mut color = color_map.get_treemap(node.extension());
+        if node.deleted {
+            let luma =
+                (0.299 * color.r() as f32 + 0.587 * color.g() as f32 + 0.114 * color.b() as f32)
+                    as u8;
+            color = Color32::from_rgb(luma, luma, luma);
+        }
         leaves.push(CushionLeaf {
             rect: node.rect,
             surface,
@@ -199,12 +212,30 @@ fn collect_cushion_leaves(
     } else {
         let child_h = h * CUSHION_SCALE;
         for child in node.children.iter() {
-            collect_cushion_leaves(child, surface, child_h, false, color_map, leaves);
+            // Outline only the topmost deleted node of a deleted subtree.
+            if child.deleted && !node.deleted {
+                deleted_rects.push(child.rect);
+            }
+            collect_cushion_leaves(
+                child,
+                surface,
+                child_h,
+                false,
+                color_map,
+                leaves,
+                deleted_rects,
+            );
         }
     }
 }
 
-fn render_cushion_image(pw: usize, ph: usize, canvas: Rect, leaves: &[CushionLeaf]) -> ColorImage {
+fn render_cushion_image(
+    pw: usize,
+    ph: usize,
+    canvas: Rect,
+    leaves: &[CushionLeaf],
+    deleted_rects: &[treemap::Rect],
+) -> ColorImage {
     let mut image = ColorImage::new([pw, ph], Color32::BLACK);
 
     // Precompute normalized light direction
@@ -259,6 +290,21 @@ fn render_cushion_image(pw: usize, ph: usize, canvas: Rect, leaves: &[CushionLea
 
                 if let Some(dest) = image.pixels.get_mut(row_offset + ix) {
                     *dest = Color32::from_rgb(pr, pg, pb);
+                }
+            }
+        }
+    }
+
+    // 2px red outline just inside each deleted rect.
+    for r in deleted_rects {
+        let left = (r.x - canvas_left).max(0.0) as usize;
+        let top = (r.y - canvas_top).max(0.0) as usize;
+        let right = ((r.x + r.w - canvas_left).max(0.0) as usize + 1).min(pw);
+        let bottom = ((r.y + r.h - canvas_top).max(0.0) as usize + 1).min(ph);
+        for iy in top..bottom {
+            for ix in left..right {
+                if ix < left + 2 || ix + 2 >= right || iy < top + 2 || iy + 2 >= bottom {
+                    image.pixels[iy * pw + ix] = DELETED;
                 }
             }
         }
