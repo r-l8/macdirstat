@@ -10,6 +10,8 @@ use crate::ui;
 
 pub struct App {
     state: AppState,
+    /// Kept on App so it survives rescans.
+    show_legend: bool,
     #[cfg(target_os = "macos")]
     about_configured: bool,
 }
@@ -39,6 +41,7 @@ impl App {
     pub fn new(_cc: &eframe::CreationContext<'_>, initial_path: Option<String>) -> Self {
         let mut app = Self {
             state: AppState::WaitingForPicker { frames: 2 },
+            show_legend: true,
             #[cfg(target_os = "macos")]
             about_configured: false,
         };
@@ -129,22 +132,26 @@ impl eframe::App for App {
             }
             AppState::Loaded(loaded) => {
                 handle_delete(loaded, ctx);
-                loaded.as_mut().show_panels(ctx);
+                loaded.as_mut().show_panels(ctx, &mut self.show_legend);
             }
         }
 
         // Handle ⌘O and pending scans from breadcrumb menu (outside the match
         // to avoid borrow conflicts with self.state).
         if let AppState::Loaded(loaded) = &mut self.state {
-            let (cmd_o, cmd_n) = ctx.input(|i| {
+            let (cmd_o, cmd_n, cmd_l) = ctx.input(|i| {
                 let cmd = i.modifiers.command;
                 (
                     i.key_pressed(egui::Key::O) && cmd,
                     i.key_pressed(egui::Key::N) && cmd,
+                    i.key_pressed(egui::Key::L) && cmd,
                 )
             });
             if cmd_n {
                 spawn_window(None);
+            }
+            if cmd_l {
+                self.show_legend = !self.show_legend;
             }
             let path = if cmd_o {
                 pick_folder()
@@ -169,13 +176,13 @@ impl eframe::App for App {
 }
 
 impl LoadedState {
-    fn show_panels(&mut self, ctx: &egui::Context) {
-        self.show_status_bar(ctx);
+    fn show_panels(&mut self, ctx: &egui::Context, show_legend: &mut bool) {
+        self.show_status_bar(ctx, show_legend);
         self.show_tree_panel(ctx);
-        self.show_central_panel(ctx);
+        self.show_central_panel(ctx, *show_legend);
     }
 
-    fn show_status_bar(&mut self, ctx: &egui::Context) {
+    fn show_status_bar(&mut self, ctx: &egui::Context, show_legend: &mut bool) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!(
@@ -249,6 +256,8 @@ impl LoadedState {
                         self.treemap_texture = None;
                         ctx.data_mut(|d| d.clear());
                     }
+                    ui.toggle_value(show_legend, "Legend")
+                        .on_hover_text("Show or hide the legend (Cmd-L)");
                 });
             });
         });
@@ -268,7 +277,8 @@ impl LoadedState {
             });
     }
 
-    fn show_central_panel(&mut self, ctx: &egui::Context) {
+    /// Breadcrumb across the top; treemap and (optional) legend side by side below it.
+    fn show_central_panel(&mut self, ctx: &egui::Context, show_legend: bool) {
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut new_scan_path: Option<PathBuf> = None;
             self.show_breadcrumb(ui, &mut new_scan_path);
@@ -277,38 +287,109 @@ impl LoadedState {
                 self.pending_scan = Some(path);
             }
 
-            ui::treemap_view::show(
-                ui,
-                &mut self.tree,
-                &mut self.selected,
-                &self.color_map,
-                &mut self.cached_layout_rect,
-                &mut self.treemap_texture,
-            );
+            if show_legend {
+                egui::SidePanel::right("legend")
+                    .default_width(220.0)
+                    .min_width(160.0)
+                    .frame(egui::Frame::new().inner_margin(egui::Margin {
+                        left: 8,
+                        ..egui::Margin::ZERO
+                    }))
+                    .show_inside(ui, |ui| {
+                        ui::legend::show(ui, &self.tree.extensions);
+                    });
+            }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new())
+                .show_inside(ui, |ui| {
+                    ui::treemap_view::show(
+                        ui,
+                        &mut self.tree,
+                        &mut self.selected,
+                        &self.color_map,
+                        &mut self.cached_layout_rect,
+                        &mut self.treemap_texture,
+                    );
+                });
         });
     }
 
     fn show_breadcrumb(&self, ui: &mut egui::Ui, new_scan_path: &mut Option<PathBuf>) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let segments: Vec<&str> = self
-                .tree
-                .root_path
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .collect();
+        const SEP: &str = " \u{203A} ";
+        const SPACING: f32 = 2.0;
+        let segments: Vec<&str> = self
+            .tree
+            .root_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let last_idx = segments.len().saturating_sub(1);
 
+        // Measure the row, then elide segments [lo, hi) outward from the middle
+        // until it fits. The last segment (with the menu) is never elided.
+        let w = |text: &str, size: f32| {
+            let font = egui::FontId::proportional(size);
+            let galley =
+                ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE));
+            galley.size().x + SPACING
+        };
+        let sep_w = w(SEP, 13.0);
+        let seg_w: Vec<f32> = segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if i == last_idx {
+                    w(s, 14.0) + 14.0
+                } else {
+                    w(s, 13.0) + sep_w
+                }
+            })
+            .collect();
+        let full_w =
+            w("\u{1F4BB}", 13.0) + w("Macintosh HD", 13.0) + sep_w + seg_w.iter().sum::<f32>();
+        let dots_w = w("...", 13.0) + sep_w;
+        let avail = ui.available_width();
+        let fits = |lo: usize, hi: usize| {
+            let cut: f32 = seg_w[lo..hi].iter().sum();
+            full_w - cut + if hi > lo { dots_w } else { 0.0 } <= avail
+        };
+        let center = last_idx / 2;
+        let (mut lo, mut hi) = (center, center);
+        while !fits(lo, hi) {
+            if hi < last_idx && (hi - center <= center - lo || lo == 0) {
+                hi += 1;
+            } else if lo > 0 {
+                lo -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // Wrapped, so a path that still doesn't fit can't widen the panel.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = SPACING;
             ui.label(egui::RichText::new("\u{1F4BB}").size(13.0));
-            let last_idx = segments.len().saturating_sub(1);
             if !segments.is_empty() {
                 ui.label(egui::RichText::new("Macintosh HD").size(13.0));
                 ui.label(
-                    egui::RichText::new(" \u{203A} ")
+                    egui::RichText::new(SEP)
                         .size(13.0)
                         .color(egui::Color32::GRAY),
                 );
             }
             for (i, seg) in segments.iter().enumerate() {
+                if i >= lo && i < hi {
+                    if i == lo {
+                        ui.label(egui::RichText::new("...").size(13.0))
+                            .on_hover_text(&self.tree.root_path);
+                        ui.label(
+                            egui::RichText::new(SEP)
+                                .size(13.0)
+                                .color(egui::Color32::GRAY),
+                        );
+                    }
+                    continue;
+                }
                 if i == last_idx {
                     let blue = egui::Color32::from_rgb(56, 132, 244);
                     let text = egui::RichText::new(*seg).size(14.0).strong().color(blue);
@@ -367,7 +448,7 @@ impl LoadedState {
                 } else {
                     ui.label(egui::RichText::new(*seg).size(13.0));
                     ui.label(
-                        egui::RichText::new(" \u{203A} ")
+                        egui::RichText::new(SEP)
                             .size(13.0)
                             .color(egui::Color32::GRAY),
                     );
@@ -445,6 +526,8 @@ fn execute_delete(loaded: &mut LoadedState, target: &DeleteTarget) {
     match result {
         Ok(()) => {
             loaded.tree.mark_deleted_at_path(&target.sel_path);
+            // Legend totals only; colors don't depend on them.
+            loaded.tree.rebuild_extensions();
             loaded.selected = next_selection_after_delete(&loaded.tree.root, &target.sel_path);
             loaded.cached_layout_rect = None;
             loaded.treemap_texture = None;

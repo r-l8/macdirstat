@@ -181,6 +181,15 @@ impl FileTree {
         self.modified = merge_prev(&mut self.root, prev.root);
     }
 
+    /// Recount extension statistics over live (non-deleted) files.
+    pub fn rebuild_extensions(&mut self) {
+        let mut ext_map: HashMap<Box<str>, u64> = HashMap::new();
+        collect_extensions(&self.root, &mut ext_map);
+        let mut extensions: Vec<(Box<str>, u64)> = ext_map.into_iter().collect();
+        extensions.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        self.extensions = extensions;
+    }
+
     /// Drop deleted entries and clear added marks, making this tree the new baseline.
     pub fn clear_modifications(&mut self) {
         clear_modifications(&mut self.root);
@@ -237,6 +246,18 @@ fn merge_prev(node: &mut FileNode, prev: FileNode) -> bool {
     children.sort_unstable_by(|a, b| b.weight().cmp(&a.weight()));
     node.children = children.into();
     modified
+}
+
+fn collect_extensions(node: &FileNode, map: &mut HashMap<Box<str>, u64>) {
+    if node.deleted {
+        return;
+    }
+    if !node.is_dir {
+        *map.entry(node.extension().into()).or_default() += node.size;
+    }
+    for child in node.children.iter() {
+        collect_extensions(child, map);
+    }
 }
 
 fn clear_modifications(node: &mut FileNode) {

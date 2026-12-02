@@ -11,47 +11,49 @@ pub const ADDED: Color32 = Color32::from_rgb(40, 180, 70);
 
 const DIR_COLOR: Color32 = Color32::from_rgb(100, 100, 100);
 
-/// File categories: (hue in degrees, lowercase extensions most common first).
+/// File categories: (name, hue in degrees, lowercase extensions most common first).
 /// Hues are 36 degrees apart; an extension's list position picks its shade.
-const CATEGORIES: &[(f32, &[&str])] = &[
-    // Video: blue
-    (234.0, &["mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "flv", "mpg"]),
-    // Image: orange-red
-    (18.0, &[
+#[rustfmt::skip]
+const CATEGORIES: &[(&str, f32, &[&str])] = &[
+    // Blue
+    ("Video", 234.0, &["mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "flv", "mpg"]),
+    // Orange-red
+    ("Image", 18.0, &[
         "jpg", "png", "heic", "jpeg", "gif", "webp", "tiff", "psd", "svg", "raw", "dng", "cr2",
         "nef", "bmp", "ico", "tif",
     ]),
-    // Audio: magenta
-    (306.0, &["mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "aiff", "mid"]),
-    // Archive / disk image: amber
-    (54.0, &[
+    // Magenta
+    ("Audio", 306.0, &["mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "aiff", "mid"]),
+    // Amber
+    ("Archive", 54.0, &[
         "zip", "7z", "rar", "tar", "gz", "xz", "zst", "bz2", "dmg", "iso", "tgz", "pkg", "xip",
     ]),
-    // Source: green
-    (126.0, &[
+    // Green
+    ("Source", 126.0, &[
         "c", "h", "rs", "py", "cpp", "js", "ts", "go", "hpp", "java", "swift", "cc", "m", "sh",
         "kt", "rb", "lua", "s",
     ]),
-    // Build output / binaries: teal
-    (162.0, &[
+    // Teal
+    ("Build output", 162.0, &[
         "o", "a", "dylib", "so", "rlib", "rmeta", "bin", "d", "wasm", "jar", "class", "pyc",
         "exe", "dll", "obj", "lib",
     ]),
-    // Data: cyan
-    (198.0, &[
+    // Cyan
+    ("Data", 198.0, &[
         "json", "db", "sqlite", "log", "csv", "xml", "plist", "yaml", "yml", "i64", "idb",
         "parquet", "npy",
     ]),
-    // Documents: violet
-    (270.0, &[
+    // Violet
+    ("Documents", 270.0, &[
         "pdf", "txt", "md", "html", "docx", "epub", "rtf", "pages", "xlsx", "pptx", "key",
         "doc", "xls", "ppt",
     ]),
-    // Extensionless files: rose
-    (342.0, &["(no ext)"]),
+    // Rose
+    ("No extension", 342.0, &["(no ext)"]),
 ];
 
-/// Hue for extensions not in any category; shade picked by hash.
+/// Category for extensions not in any list (yellow-green); shade picked by hash.
+const OTHER: &str = "Other";
 const OTHER_HUE: f32 = 90.0;
 
 /// Shade variants: (hue offset, saturation, lightness). Variants differ mostly in
@@ -70,13 +72,13 @@ const SHADES: [(f32, f32, f32); 9] = [
     (-8.0, 0.75, 0.36),
 ];
 
-/// Stable color for a file extension, independent of scan contents.
-pub fn extension_color(ext: &str) -> Color32 {
+/// Category name and stable color for a file extension, independent of scan contents.
+pub fn classify(ext: &str) -> (&'static str, Color32) {
     let lower = ext.to_ascii_lowercase();
-    for &(hue, exts) in CATEGORIES {
+    for &(name, hue, exts) in CATEGORIES {
         if let Some(i) = exts.iter().position(|&e| e == lower) {
             let (dh, s, l) = SHADES[i % SHADES.len()];
-            return hsl(hue + dh, s, l);
+            return (name, hsl(hue + dh, s, l));
         }
     }
     // FNV-1a: fixed across runs and Rust versions, unlike std's hasher.
@@ -85,7 +87,7 @@ pub fn extension_color(ext: &str) -> Color32 {
         h = (h ^ b as u32).wrapping_mul(0x0100_0193);
     }
     let (dh, s, l) = SHADES[h as usize % SHADES.len()];
-    hsl(OTHER_HUE + dh, s, l)
+    (OTHER, hsl(OTHER_HUE + dh, s, l))
 }
 
 fn hsl(h: f32, s: f32, l: f32) -> Color32 {
@@ -114,7 +116,7 @@ impl ColorMap {
     pub fn from_extensions(extensions: &[(Box<str>, u64)]) -> Self {
         let map = extensions
             .iter()
-            .map(|(ext, _)| (ext.clone(), extension_color(ext)))
+            .map(|(ext, _)| (ext.clone(), classify(ext).1))
             .collect();
         Self { map }
     }
@@ -128,6 +130,6 @@ impl ColorMap {
         self.map
             .get(extension)
             .copied()
-            .unwrap_or_else(|| extension_color(extension))
+            .unwrap_or_else(|| classify(extension).1)
     }
 }
