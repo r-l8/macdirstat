@@ -3,7 +3,7 @@ use std::cell::Cell;
 use egui::{Color32, Id, Rect, RichText, pos2, vec2};
 
 use crate::format_size;
-use crate::model::color::DELETED;
+use crate::model::color::{ADDED, DELETED};
 use crate::model::tree::{FileNode, TreePath};
 
 const MAX_RENDERED_ITEMS: usize = 2000;
@@ -240,10 +240,8 @@ impl<'a> TreeCtx<'a> {
         let size_str = format_size(if node.deleted { node.deleted_size } else { node.size });
         let color = if is_selected {
             Color32::BLACK
-        } else if node.deleted {
-            DELETED
         } else {
-            Color32::from_rgb(140, 140, 140)
+            mark_color(node).unwrap_or(Color32::from_rgb(140, 140, 140))
         };
         let anchor = pos2(self.scroll_right - SIZE_COL_MARGIN, y_center);
         ui.painter().text(
@@ -273,14 +271,12 @@ impl<'a> TreeCtx<'a> {
         pos: egui::Pos2,
         name: &str,
         is_selected: bool,
-        deleted: bool,
+        mark: Option<Color32>,
     ) {
         let base_color = if is_selected {
             Color32::WHITE
-        } else if deleted {
-            DELETED
         } else {
-            ui.visuals().text_color()
+            mark.unwrap_or(ui.visuals().text_color())
         };
 
         let size_area_left = self.scroll_right - SIZE_COL_MARGIN - SIZE_COL_WIDTH;
@@ -442,7 +438,7 @@ impl<'a> TreeCtx<'a> {
                 pos2(name_x.get(), header_row_y + 10.0),
                 &name_owned,
                 is_sel,
-                node.deleted,
+                mark_color(node),
             );
             self.paint_size(ui, header_row_y + 10.0, node, is_sel);
         } else {
@@ -477,10 +473,21 @@ impl<'a> TreeCtx<'a> {
                 pos2(name_x.get(), y_before + 10.0),
                 display_name,
                 is_selected,
-                node.deleted,
+                mark_color(node),
             );
             self.paint_size(ui, y_before + 10.0, node, is_selected);
         }
+    }
+}
+
+/// Text color marking a node deleted or added since the baseline scan, if either.
+fn mark_color(node: &FileNode) -> Option<Color32> {
+    if node.deleted {
+        Some(DELETED)
+    } else if node.added {
+        Some(ADDED)
+    } else {
+        None
     }
 }
 

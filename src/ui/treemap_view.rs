@@ -2,7 +2,7 @@ use egui::{Color32, ColorImage, Rect, Sense, TextureHandle, TextureOptions, pos2
 use treemap::{MapItem, Mappable, TreemapLayout};
 
 use crate::format_size;
-use crate::model::color::{ColorMap, DELETED, PALETTE_BRIGHTNESS};
+use crate::model::color::{ADDED, ColorMap, DELETED, PALETTE_BRIGHTNESS};
 use crate::model::tree::{FileNode, FileTree, TreePath};
 
 /// Cushion surface coefficients: [a_x, a_y, c_x, c_y]
@@ -68,7 +68,7 @@ pub fn show(
 
         // Collect cushion leaves
         let mut leaves = Vec::new();
-        let mut deleted_rects = Vec::new();
+        let mut outlines = Vec::new();
         let surface = [0.0f64; 4];
         collect_cushion_leaves(
             &tree.root,
@@ -77,14 +77,14 @@ pub fn show(
             true,
             color_map,
             &mut leaves,
-            &mut deleted_rects,
+            &mut outlines,
         );
 
         // Render cushion texture
         let pw = w as usize;
         let ph = h as usize;
         if pw > 0 && ph > 0 {
-            let image = render_cushion_image(pw, ph, canvas, &leaves, &deleted_rects);
+            let image = render_cushion_image(pw, ph, canvas, &leaves, &outlines);
             let texture = ui
                 .ctx()
                 .load_texture("treemap_cushion", image, TextureOptions::NEAREST);
@@ -121,6 +121,8 @@ pub fn show(
             let full_path = build_path(&tree.root, &hover_path);
             let tip = if node.deleted {
                 format!("{}\n{} (deleted)", full_path, format_size(node.deleted_size))
+            } else if node.added {
+                format!("{}\n{} (added)", full_path, format_size(node.size))
             } else {
                 format!("{}\n{}", full_path, format_size(node.size))
             };
@@ -188,7 +190,7 @@ fn collect_cushion_leaves(
     is_root: bool,
     color_map: &ColorMap,
     leaves: &mut Vec<CushionLeaf>,
-    deleted_rects: &mut Vec<treemap::Rect>,
+    outlines: &mut Vec<(treemap::Rect, Color32)>,
 ) {
     // Add ridge for this node (skip root per WinDirStat)
     if !is_root {
@@ -212,18 +214,14 @@ fn collect_cushion_leaves(
     } else {
         let child_h = h * CUSHION_SCALE;
         for child in node.children.iter() {
-            // Outline only the topmost deleted node of a deleted subtree.
+            // Outline only the topmost node of a deleted or added subtree.
             if child.deleted && !node.deleted {
-                deleted_rects.push(child.rect);
+                outlines.push((child.rect, DELETED));
+            } else if child.added && !node.added {
+                outlines.push((child.rect, ADDED));
             }
             collect_cushion_leaves(
-                child,
-                surface,
-                child_h,
-                false,
-                color_map,
-                leaves,
-                deleted_rects,
+                child, surface, child_h, false, color_map, leaves, outlines,
             );
         }
     }
@@ -234,7 +232,7 @@ fn render_cushion_image(
     ph: usize,
     canvas: Rect,
     leaves: &[CushionLeaf],
-    deleted_rects: &[treemap::Rect],
+    outlines: &[(treemap::Rect, Color32)],
 ) -> ColorImage {
     let mut image = ColorImage::new([pw, ph], Color32::BLACK);
 
@@ -295,16 +293,23 @@ fn render_cushion_image(
         }
     }
 
-    // 2px red outline just inside each deleted rect.
-    for r in deleted_rects {
+    // 2px colored outline just inside each rect, plus a 1px dark inner edge so it
+    // stays visible on blocks of a similar hue.
+    for (r, color) in outlines {
         let left = (r.x - canvas_left).max(0.0) as usize;
         let top = (r.y - canvas_top).max(0.0) as usize;
         let right = ((r.x + r.w - canvas_left).max(0.0) as usize + 1).min(pw);
         let bottom = ((r.y + r.h - canvas_top).max(0.0) as usize + 1).min(ph);
         for iy in top..bottom {
             for ix in left..right {
-                if ix < left + 2 || ix + 2 >= right || iy < top + 2 || iy + 2 >= bottom {
-                    image.pixels[iy * pw + ix] = DELETED;
+                let edge_dist = (ix - left)
+                    .min(right - 1 - ix)
+                    .min(iy - top)
+                    .min(bottom - 1 - iy);
+                if edge_dist < 2 {
+                    image.pixels[iy * pw + ix] = *color;
+                } else if edge_dist == 2 {
+                    image.pixels[iy * pw + ix] = Color32::BLACK;
                 }
             }
         }

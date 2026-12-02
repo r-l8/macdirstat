@@ -32,8 +32,11 @@ pub struct FileNode {
     pub file_count: u64,
     /// Cached directory count (0 for files, 1 + sum of children for dirs).
     pub dir_count: u64,
-    /// Deleted since an earlier scan this session; such nodes have size/counts of 0.
+    /// Deleted since the baseline scan; such nodes have size/counts of 0.
     pub deleted: bool,
+    /// Not present in the baseline scan (the first this session, or since the
+    /// last Clear Modifications).
+    pub added: bool,
     /// Bytes of deleted entries in this subtree (a deleted node's own bytes live here).
     pub deleted_size: u64,
 }
@@ -77,6 +80,13 @@ impl FileNode {
             child.mark_deleted();
         }
     }
+
+    fn mark_added(&mut self) {
+        self.added = true;
+        for child in self.children.iter_mut() {
+            child.mark_added();
+        }
+    }
 }
 
 /// The complete scanned file tree with precomputed extension statistics.
@@ -85,6 +95,8 @@ pub struct FileTree {
     pub root_path: String,
     /// Extension -> total bytes mapping, sorted by size descending.
     pub extensions: Vec<(Box<str>, u64)>,
+    /// Has deleted or added entries relative to the baseline scan.
+    pub modified: bool,
 }
 
 impl FileTree {
@@ -128,6 +140,7 @@ impl FileTree {
             root: root_node,
             root_path: root.display().to_string(),
             extensions,
+            modified: false,
         }
     }
 
@@ -159,17 +172,29 @@ impl FileTree {
             node = &mut node.children[idx];
         }
         node.mark_deleted();
+        self.modified = true;
     }
 
-    /// Carry entries of `prev` missing from this scan over as deleted nodes.
-    pub fn merge_deleted(&mut self, prev: FileTree) {
-        merge_deleted(&mut self.root, prev.root);
+    /// Diff against `prev` (same root): entries of `prev` missing here become deleted
+    /// nodes, and entries missing from `prev` are marked added.
+    pub fn merge_prev(&mut self, prev: FileTree) {
+        self.modified = merge_prev(&mut self.root, prev.root);
+    }
+
+    /// Drop deleted entries and clear added marks, making this tree the new baseline.
+    pub fn clear_modifications(&mut self) {
+        clear_modifications(&mut self.root);
+        self.modified = false;
     }
 }
 
-/// Match `prev`'s children to `node`'s by name; unmatched ones become deleted children.
-fn merge_deleted(node: &mut FileNode, prev: FileNode) {
+/// Match `prev`'s children to `node`'s by name. Unmatched old ones become deleted
+/// children (unless they were themselves added after the baseline); unmatched new
+/// ones are marked added. Returns whether anything is deleted or added.
+fn merge_prev(node: &mut FileNode, prev: FileNode) -> bool {
     let mut children = std::mem::take(&mut node.children).into_vec();
+    let mut matched = vec![false; children.len()];
+    let mut modified = false;
     let matches: Vec<Option<usize>> = {
         let index: HashMap<&str, usize> = children
             .iter()
@@ -183,16 +208,46 @@ fn merge_deleted(node: &mut FileNode, prev: FileNode) {
     };
     for (mut old, m) in prev.children.into_vec().into_iter().zip(matches) {
         match m {
-            Some(i) if children[i].is_dir && old.is_dir => merge_deleted(&mut children[i], old),
-            Some(_) => {}
+            Some(i) => {
+                matched[i] = true;
+                let child = &mut children[i];
+                if old.added {
+                    child.mark_added();
+                    modified = true;
+                } else if child.is_dir && old.is_dir {
+                    modified |= merge_prev(child, old);
+                }
+            }
+            None if old.added => {}
             None => {
                 old.mark_deleted();
                 children.push(old);
+                modified = true;
             }
+        }
+    }
+    // `matched` covers only this scan's children, not the deleted ones pushed above.
+    for (child, &m) in children.iter_mut().zip(&matched) {
+        if !m {
+            child.mark_added();
+            modified = true;
         }
     }
     node.deleted_size = children.iter().map(|c| c.deleted_size).sum();
     children.sort_unstable_by(|a, b| b.weight().cmp(&a.weight()));
+    node.children = children.into();
+    modified
+}
+
+fn clear_modifications(node: &mut FileNode) {
+    node.added = false;
+    node.deleted_size = 0;
+    let mut children = std::mem::take(&mut node.children).into_vec();
+    children.retain(|c| !c.deleted);
+    for child in children.iter_mut() {
+        clear_modifications(child);
+    }
+    children.sort_unstable_by(|a, b| b.size.cmp(&a.size));
     node.children = children.into();
 }
 
@@ -248,6 +303,7 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>) -> FileNode {
                 file_count: 1,
                 dir_count: 0,
                 deleted: false,
+                added: false,
                 deleted_size: 0,
             });
         }
@@ -289,6 +345,7 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>) -> FileNode {
         file_count: total_file_count,
         dir_count: total_dir_count + 1,
         deleted: false,
+        added: false,
         deleted_size: 0,
     }
 }

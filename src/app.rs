@@ -33,8 +33,6 @@ struct LoadedState {
     cached_layout_rect: Option<egui::Rect>,
     treemap_texture: Option<egui::TextureHandle>,
     pending_scan: Option<PathBuf>,
-    /// Drop deleted entries on the pending scan instead of carrying them forward.
-    fresh_scan: bool,
 }
 
 impl App {
@@ -83,7 +81,7 @@ impl eframe::App for App {
             let mut tree = FileTree::scan(path);
             let scan_time_ms = start_time.elapsed().as_secs_f64() * 1000.0;
             if let Some(prev) = prev.take() {
-                tree.merge_deleted(prev);
+                tree.merge_prev(prev);
             }
             let color_map = ColorMap::from_extensions(&tree.extensions);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
@@ -100,7 +98,6 @@ impl eframe::App for App {
                 cached_layout_rect: None,
                 treemap_texture: None,
                 pending_scan: None,
-                fresh_scan: false,
             }));
         }
 
@@ -155,8 +152,8 @@ impl eframe::App for App {
                 loaded.pending_scan.take()
             };
             if let Some(path) = path {
-                // Rescanning the same root diffs against the old tree to mark deletions.
-                let keep = !loaded.fresh_scan && Path::new(&loaded.tree.root_path) == path;
+                // Rescanning the same root diffs against the old tree to mark changes.
+                let keep = Path::new(&loaded.tree.root_path) == path;
                 let old = std::mem::replace(
                     &mut self.state,
                     AppState::WaitingForPicker { frames: u8::MAX },
@@ -244,9 +241,13 @@ impl LoadedState {
                     if rescan_btn.clicked() {
                         self.pending_scan = Some(PathBuf::from(&self.tree.root_path));
                     }
-                    if deleted_size > 0 && ui.button("Fresh Scan").clicked() {
-                        self.pending_scan = Some(PathBuf::from(&self.tree.root_path));
-                        self.fresh_scan = true;
+                    if self.tree.modified && ui.button("Clear Modifications").clicked() {
+                        self.tree.clear_modifications();
+                        // Child indices changed, so drop index-path keyed state.
+                        self.selected = None;
+                        self.cached_layout_rect = None;
+                        self.treemap_texture = None;
+                        ctx.data_mut(|d| d.clear());
                     }
                 });
             });

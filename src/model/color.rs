@@ -6,6 +6,9 @@ pub const PALETTE_BRIGHTNESS: f64 = 0.6;
 /// Color for entries deleted since an earlier scan.
 pub const DELETED: Color32 = Color32::from_rgb(220, 50, 50);
 
+/// Color for entries added since the baseline scan.
+pub const ADDED: Color32 = Color32::from_rgb(40, 180, 70);
+
 const DIR_COLOR: Color32 = Color32::from_rgb(100, 100, 100);
 
 /// File categories: (hue in degrees, lowercase extensions most common first).
