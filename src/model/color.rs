@@ -1,192 +1,130 @@
 use egui::Color32;
 
+/// Average channel brightness the treemap renderer's lighting is tuned for.
 pub const PALETTE_BRIGHTNESS: f64 = 0.6;
 
 /// Color for entries deleted since an earlier scan.
 pub const DELETED: Color32 = Color32::from_rgb(220, 50, 50);
 
-// 18 distinct hues, all readable on light backgrounds.
-// Medium-dark, moderately saturated — good for tree text and cushion treemap base.
-const RAW_PALETTE: [(u8, u8, u8); 18] = [
-    (0, 0, 200),    // Blue
-    (200, 0, 0),    // Red
-    (0, 130, 0),    // Green
-    (160, 0, 160),  // Purple
-    (180, 100, 0),  // Brown/Orange
-    (0, 130, 130),  // Teal
-    (180, 0, 80),   // Crimson
-    (80, 80, 180),  // Slate Blue
-    (0, 100, 60),   // Forest Green
-    (150, 60, 0),   // Rust
-    (100, 0, 180),  // Violet
-    (0, 110, 170),  // Cerulean
-    (160, 60, 100), // Mauve
-    (100, 120, 0),  // Olive
-    (170, 0, 130),  // Magenta
-    (0, 90, 120),   // Dark Cyan
-    (120, 70, 40),  // Sienna
-    (80, 0, 120),   // Indigo
-];
-
-/// Raw palette as Color32 — used for tree text where readability matters.
-const PALETTE_TEXT: [Color32; 18] = {
-    let mut result = [Color32::BLACK; 18];
-    let mut i = 0;
-    while i < 18 {
-        let (r, g, b) = RAW_PALETTE[i];
-        result[i] = Color32::from_rgb(r, g, b);
-        i += 1;
-    }
-    result
-};
-
-/// Normalized palette (brightness 0.6) — used as base for cushion treemap shading.
-const PALETTE_TREEMAP: [Color32; 18] = {
-    let mut result = [Color32::BLACK; 18];
-    let mut i = 0;
-    while i < 18 {
-        let (r, g, b) = RAW_PALETTE[i];
-        let (nr, ng, nb) = normalize_color(r, g, b, PALETTE_BRIGHTNESS);
-        result[i] = Color32::from_rgb(nr, ng, nb);
-        i += 1;
-    }
-    result
-};
-
-/// WinDirStat MakeBrightColor + NormalizeColor algorithm.
-/// Scales RGB so average brightness = target, then redistributes overflow.
-const fn normalize_color(r: u8, g: u8, b: u8, target: f64) -> (u8, u8, u8) {
-    let sum = r as f64 + g as f64 + b as f64;
-    if sum < 0.001 {
-        let v = (target * 255.0) as u8;
-        return (v, v, v);
-    }
-
-    let f = 3.0 * target * 255.0 / sum;
-    let mut rf = r as f64 * f;
-    let mut gf = g as f64 * f;
-    let mut bf = b as f64 * f;
-
-    // NormalizeColor: redistribute overflow
-    let mut iterations = 0;
-    while iterations < 10 {
-        let mut overflow = 0.0;
-        let mut under_count = 0;
-
-        if rf > 255.0 {
-            overflow += rf - 255.0;
-            rf = 255.0;
-        } else {
-            under_count += 1;
-        }
-        if gf > 255.0 {
-            overflow += gf - 255.0;
-            gf = 255.0;
-        } else {
-            under_count += 1;
-        }
-        if bf > 255.0 {
-            overflow += bf - 255.0;
-            bf = 255.0;
-        } else {
-            under_count += 1;
-        }
-
-        if overflow < 0.5 || under_count == 0 {
-            break;
-        }
-
-        let add = overflow / under_count as f64;
-        if rf < 255.0 {
-            rf += add;
-        }
-        if gf < 255.0 {
-            gf += add;
-        }
-        if bf < 255.0 {
-            bf += add;
-        }
-
-        iterations += 1;
-    }
-
-    let cr = if rf < 0.0 {
-        0
-    } else if rf > 255.0 {
-        255
-    } else {
-        rf as u8
-    };
-    let cg = if gf < 0.0 {
-        0
-    } else if gf > 255.0 {
-        255
-    } else {
-        gf as u8
-    };
-    let cb = if bf < 0.0 {
-        0
-    } else if bf > 255.0 {
-        255
-    } else {
-        bf as u8
-    };
-
-    (cr, cg, cb)
-}
-
 const DIR_COLOR: Color32 = Color32::from_rgb(100, 100, 100);
 
-/// Maps extensions to colors. Stores paired (text, treemap) colors in a single map.
+/// File categories: (hue in degrees, lowercase extensions most common first).
+/// Hues are 36 degrees apart; an extension's list position picks its shade.
+const CATEGORIES: &[(f32, &[&str])] = &[
+    // Video: blue
+    (234.0, &["mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "flv", "mpg"]),
+    // Image: orange-red
+    (18.0, &[
+        "jpg", "png", "heic", "jpeg", "gif", "webp", "tiff", "psd", "svg", "raw", "dng", "cr2",
+        "nef", "bmp", "ico", "tif",
+    ]),
+    // Audio: magenta
+    (306.0, &["mp3", "m4a", "flac", "wav", "aac", "ogg", "opus", "aiff", "mid"]),
+    // Archive / disk image: amber
+    (54.0, &[
+        "zip", "7z", "rar", "tar", "gz", "xz", "zst", "bz2", "dmg", "iso", "tgz", "pkg", "xip",
+    ]),
+    // Source: green
+    (126.0, &[
+        "c", "h", "rs", "py", "cpp", "js", "ts", "go", "hpp", "java", "swift", "cc", "m", "sh",
+        "kt", "rb", "lua", "s",
+    ]),
+    // Build output / binaries: teal
+    (162.0, &[
+        "o", "a", "dylib", "so", "rlib", "rmeta", "bin", "d", "wasm", "jar", "class", "pyc",
+        "exe", "dll", "obj", "lib",
+    ]),
+    // Data: cyan
+    (198.0, &[
+        "json", "db", "sqlite", "log", "csv", "xml", "plist", "yaml", "yml", "i64", "idb",
+        "parquet", "npy",
+    ]),
+    // Documents: violet
+    (270.0, &[
+        "pdf", "txt", "md", "html", "docx", "epub", "rtf", "pages", "xlsx", "pptx", "key",
+        "doc", "xls", "ppt",
+    ]),
+    // Extensionless files: rose
+    (342.0, &["(no ext)"]),
+];
+
+/// Hue for extensions not in any category; shade picked by hash.
+const OTHER_HUE: f32 = 90.0;
+
+/// Shade variants: (hue offset, saturation, lightness). Variants differ mostly in
+/// tone; hue offsets stay within +/-8 so shades don't drift into the neighbouring
+/// category's 36-degree band. Lightness is capped so the treemap's lighting
+/// doesn't wash light shades out to white.
+const SHADES: [(f32, f32, f32); 9] = [
+    (0.0, 0.75, 0.50),
+    (0.0, 0.75, 0.64),
+    (0.0, 0.75, 0.36),
+    (0.0, 0.40, 0.50),
+    (8.0, 0.75, 0.50),
+    (-8.0, 0.75, 0.50),
+    (0.0, 0.40, 0.64),
+    (8.0, 0.75, 0.64),
+    (-8.0, 0.75, 0.36),
+];
+
+/// Stable color for a file extension, independent of scan contents.
+pub fn extension_color(ext: &str) -> Color32 {
+    let lower = ext.to_ascii_lowercase();
+    for &(hue, exts) in CATEGORIES {
+        if let Some(i) = exts.iter().position(|&e| e == lower) {
+            let (dh, s, l) = SHADES[i % SHADES.len()];
+            return hsl(hue + dh, s, l);
+        }
+    }
+    // FNV-1a: fixed across runs and Rust versions, unlike std's hasher.
+    let mut h: u32 = 0x811c_9dc5;
+    for b in lower.bytes() {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    let (dh, s, l) = SHADES[h as usize % SHADES.len()];
+    hsl(OTHER_HUE + dh, s, l)
+}
+
+fn hsl(h: f32, s: f32, l: f32) -> Color32 {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = h.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    let to_u8 = |v: f32| ((v + m) * 255.0).round() as u8;
+    Color32::from_rgb(to_u8(r), to_u8(g), to_u8(b))
+}
+
+/// Per-scan cache of extension colors, so the treemap avoids the category lookup per leaf.
 pub struct ColorMap {
-    map: std::collections::HashMap<Box<str>, (Color32, Color32)>,
+    map: std::collections::HashMap<Box<str>, Color32>,
 }
 
 impl ColorMap {
-    /// Build a color map from sorted extensions (largest first).
     pub fn from_extensions(extensions: &[(Box<str>, u64)]) -> Self {
-        let mut map = std::collections::HashMap::new();
-        for (i, (ext, _)) in extensions.iter().enumerate() {
-            let idx = i % PALETTE_TEXT.len();
-            map.insert(ext.clone(), (PALETTE_TEXT[idx], PALETTE_TREEMAP[idx]));
-        }
+        let map = extensions
+            .iter()
+            .map(|(ext, _)| (ext.clone(), extension_color(ext)))
+            .collect();
         Self { map }
     }
 
-    /// Give extensions not yet mapped the next palette slots, leaving existing ones as-is.
-    pub fn extend(&mut self, extensions: &[(Box<str>, u64)]) {
-        for (ext, _) in extensions {
-            if !self.map.contains_key(ext) {
-                let idx = self.map.len() % PALETTE_TEXT.len();
-                self.map
-                    .insert(ext.clone(), (PALETTE_TEXT[idx], PALETTE_TREEMAP[idx]));
-            }
-        }
-    }
-
-    /// Get readable text color for an extension (raw palette, good contrast on light backgrounds).
-    pub fn get(&self, extension: &str) -> Color32 {
-        if extension.is_empty() {
-            return DIR_COLOR;
-        }
-        self.map
-            .get(extension)
-            .map(|&(text, _)| text)
-            .unwrap_or(PALETTE_TEXT[PALETTE_TEXT.len() - 1])
-    }
-
-    /// Get treemap base color for an extension (normalized to brightness 0.6 for cushion shading).
+    /// Treemap base color for an extension; empty extension means a directory.
     pub fn get_treemap(&self, extension: &str) -> Color32 {
         if extension.is_empty() {
             return DIR_COLOR;
         }
+        // Extensions only on deleted entries aren't in this scan's map.
         self.map
             .get(extension)
-            .map(|&(_, treemap)| treemap)
-            .unwrap_or(PALETTE_TREEMAP[PALETTE_TREEMAP.len() - 1])
-    }
-
-    pub fn dir_color() -> Color32 {
-        DIR_COLOR
+            .copied()
+            .unwrap_or_else(|| extension_color(extension))
     }
 }

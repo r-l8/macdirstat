@@ -19,9 +19,8 @@ enum AppState {
     Scanning {
         path: PathBuf,
         start_time: Instant,
-        /// Previous tree of the same root, diffed against to mark deleted entries,
-        /// and its color map, kept so colors stay stable across rescans.
-        prev: Option<(FileTree, ColorMap)>,
+        /// Previous tree of the same root, diffed against to mark deleted entries.
+        prev: Option<FileTree>,
     },
     Loaded(Box<LoadedState>),
 }
@@ -51,7 +50,7 @@ impl App {
         app
     }
 
-    fn start_scan(&mut self, path: PathBuf, prev: Option<(FileTree, ColorMap)>) {
+    fn start_scan(&mut self, path: PathBuf, prev: Option<FileTree>) {
         self.state = AppState::Scanning {
             path,
             start_time: Instant::now(),
@@ -83,14 +82,10 @@ impl eframe::App for App {
         {
             let mut tree = FileTree::scan(path);
             let scan_time_ms = start_time.elapsed().as_secs_f64() * 1000.0;
-            let color_map = match prev.take() {
-                Some((prev_tree, mut color_map)) => {
-                    tree.merge_deleted(prev_tree);
-                    color_map.extend(&tree.extensions);
-                    color_map
-                }
-                None => ColorMap::from_extensions(&tree.extensions),
-            };
+            if let Some(prev) = prev.take() {
+                tree.merge_deleted(prev);
+            }
+            let color_map = ColorMap::from_extensions(&tree.extensions);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                 "MacDirStat - {}",
                 path.display()
@@ -167,7 +162,7 @@ impl eframe::App for App {
                     AppState::WaitingForPicker { frames: u8::MAX },
                 );
                 let prev = match old {
-                    AppState::Loaded(l) if keep => Some((l.tree, l.color_map)),
+                    AppState::Loaded(l) if keep => Some(l.tree),
                     _ => None,
                 };
                 self.start_scan(path, prev);

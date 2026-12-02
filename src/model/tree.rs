@@ -39,12 +39,16 @@ pub struct FileNode {
 }
 
 impl FileNode {
-    /// Get the file extension, or empty string for dirs/extensionless files.
+    /// Get the file extension, "(no ext)" for extensionless files (the scan's color
+    /// map key), or empty string for dirs.
     pub fn extension(&self) -> &str {
         if self.is_dir {
             ""
         } else {
-            raw_extension(&self.name)
+            match raw_extension(&self.name) {
+                "" => "(no ext)",
+                ext => ext,
+            }
         }
     }
 
