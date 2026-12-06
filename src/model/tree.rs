@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::scan::getattrlistbulk::{self, DirEntry};
@@ -281,14 +281,32 @@ fn build_root_node(path: &Path) -> FileNode {
         );
     }
     let name: Box<str> = path.display().to_string().into();
-    let node = build_node_fd(fd, name);
+    let node = build_node_fd(fd, name, &firmlink_skips(path));
     getattrlistbulk::close_dir(fd);
     node
 }
 
+/// Data-volume aliases of firmlinked dirs whose firmlink source is also under `root`,
+/// relative to `root`. Skipping them avoids counting e.g. /Users twice when scanning /.
+fn firmlink_skips(root: &Path) -> Vec<PathBuf> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let table = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
+    table
+        .lines()
+        .filter_map(|line| {
+            let (src, target) = line.split_once('\t')?;
+            if !Path::new(src).starts_with(&root) {
+                return None;
+            }
+            let data = Path::new("/System/Volumes/Data").join(target);
+            data.strip_prefix(&root).ok().map(Path::to_path_buf)
+        })
+        .collect()
+}
+
 /// Build a FileNode from an already-opened directory fd.
-/// `node_name` is the display name for this node.
-fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>) -> FileNode {
+/// `node_name` is the display name for this node; `skips` are paths relative to it to omit.
+fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>, skips: &[PathBuf]) -> FileNode {
     use rayon::prelude::*;
 
     let entries = getattrlistbulk::scan_dir_entries_fd(parent_fd);
@@ -301,7 +319,9 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>) -> FileNode {
 
     for entry in &entries {
         if entry.is_dir {
-            dir_names.push(entry);
+            if !skips.iter().any(|s| s == Path::new(&*entry.name)) {
+                dir_names.push(entry);
+            }
         } else {
             total_size += entry.file_size;
             total_file_count += 1;
@@ -332,8 +352,12 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>) -> FileNode {
 
     // Recurse into subdirectories — use openat() relative to parent fd
     let build_child = |entry: &&DirEntry| -> FileNode {
+        let child_skips: Vec<PathBuf> = skips
+            .iter()
+            .filter_map(|s| s.strip_prefix(&*entry.name).ok().map(Path::to_path_buf))
+            .collect();
         let child_fd = getattrlistbulk::openat_dir(parent_fd, &entry.name);
-        let node = build_node_fd(child_fd, entry.name.clone());
+        let node = build_node_fd(child_fd, entry.name.clone(), &child_skips);
         getattrlistbulk::close_dir(child_fd);
         node
     };
