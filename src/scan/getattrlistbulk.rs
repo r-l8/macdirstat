@@ -22,10 +22,14 @@ const ATTR_BIT_MAP_COUNT: libc::c_ushort = 5;
 // commonattr bits (from sys/attr.h)
 const ATTR_CMN_RETURNED_ATTRS: libc::attrgroup_t = 0x8000_0000;
 const ATTR_CMN_NAME: libc::attrgroup_t = 0x0000_0001;
+const ATTR_CMN_DEVID: libc::attrgroup_t = 0x0000_0002;
 const ATTR_CMN_OBJTYPE: libc::attrgroup_t = 0x0000_0008;
+const ATTR_CMN_FILEID: libc::attrgroup_t = 0x0200_0000;
 
 // fileattr bits
+const ATTR_FILE_LINKCOUNT: libc::attrgroup_t = 0x0000_0001;
 const ATTR_FILE_TOTALSIZE: libc::attrgroup_t = 0x0000_0002;
+const ATTR_FILE_ALLOCSIZE: libc::attrgroup_t = 0x0000_0004;
 
 // Object types
 const VDIR: u32 = 2; // directory
@@ -34,7 +38,12 @@ const VDIR: u32 = 2; // directory
 pub(crate) struct DirEntry {
     pub name: Box<str>,
     pub is_dir: bool,
+    /// Logical size (sum of fork lengths).
     pub file_size: u64,
+    /// Bytes allocated on disk.
+    pub alloc_size: u64,
+    /// (dev, inode) of a file with more than one hard link.
+    pub hardlink: Option<(i32, u64)>,
 }
 
 /// Open a directory and return its fd, or -1 on error.
@@ -95,8 +104,12 @@ pub(crate) fn scan_dir_entries_fd(fd: libc::c_int) -> Vec<DirEntry> {
 
     let mut attrlist: libc::attrlist = unsafe { std::mem::zeroed() };
     attrlist.bitmapcount = ATTR_BIT_MAP_COUNT;
-    attrlist.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
-    attrlist.fileattr = ATTR_FILE_TOTALSIZE;
+    attrlist.commonattr = ATTR_CMN_RETURNED_ATTRS
+        | ATTR_CMN_NAME
+        | ATTR_CMN_DEVID
+        | ATTR_CMN_OBJTYPE
+        | ATTR_CMN_FILEID;
+    attrlist.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE;
 
     let mut results = Vec::new();
 
@@ -168,6 +181,7 @@ fn parse_dir_entries(buffer: &[u8], count: usize, results: &mut Vec<DirEntry>) {
             offset += entry_length;
             continue;
         }
+        let returned_cmnattr = read_u32(buffer, pos);
         let returned_fileattr = read_u32(buffer, pos + 12);
 
         let name_ref_pos = pos + 20;
@@ -196,19 +210,28 @@ fn parse_dir_entries(buffer: &[u8], count: usize, results: &mut Vec<DirEntry>) {
             continue;
         };
 
-        let obj_type_pos = name_ref_pos + 8;
-        let obj_type = read_u32(buffer, obj_type_pos);
-
-        let file_size = if returned_fileattr & ATTR_FILE_TOTALSIZE != 0 {
-            read_u64(buffer, obj_type_pos + 4)
-        } else {
-            0
+        // Remaining attributes are packed in bit order, only those returned, each 4-aligned.
+        let mut cur = name_ref_pos + 8;
+        let mut take = |group: u32, bit: u32, len: usize| -> Option<usize> {
+            (group & bit != 0).then(|| {
+                cur += len;
+                cur - len
+            })
         };
+        let dev = take(returned_cmnattr, ATTR_CMN_DEVID, 4).map_or(0, |p| read_i32(buffer, p));
+        let obj_type = take(returned_cmnattr, ATTR_CMN_OBJTYPE, 4).map_or(0, |p| read_u32(buffer, p));
+        let ino = take(returned_cmnattr, ATTR_CMN_FILEID, 8).map(|p| read_u64(buffer, p));
+        let nlink = take(returned_fileattr, ATTR_FILE_LINKCOUNT, 4).map_or(1, |p| read_u32(buffer, p));
+        let file_size = take(returned_fileattr, ATTR_FILE_TOTALSIZE, 8).map_or(0, |p| read_u64(buffer, p));
+        let alloc_size = take(returned_fileattr, ATTR_FILE_ALLOCSIZE, 8).map_or(0, |p| read_u64(buffer, p));
 
+        let is_dir = obj_type == VDIR;
         results.push(DirEntry {
             name,
-            is_dir: obj_type == VDIR,
+            is_dir,
             file_size,
+            alloc_size,
+            hardlink: ino.filter(|_| !is_dir && nlink > 1).map(|i| (dev, i)),
         });
         offset += entry_length;
     }

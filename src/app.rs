@@ -12,6 +12,8 @@ pub struct App {
     state: AppState,
     /// Kept on App so it survives rescans.
     show_legend: bool,
+    /// Size mode (on disk vs apparent), kept across rescans.
+    on_disk: bool,
     #[cfg(target_os = "macos")]
     about_configured: bool,
 }
@@ -42,6 +44,7 @@ impl App {
         let mut app = Self {
             state: AppState::WaitingForPicker { frames: 2 },
             show_legend: true,
+            on_disk: true,
             #[cfg(target_os = "macos")]
             about_configured: false,
         };
@@ -83,6 +86,7 @@ impl eframe::App for App {
         {
             let mut tree = FileTree::scan(path);
             let scan_time_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+            tree.set_on_disk(self.on_disk);
             if let Some(prev) = prev.take() {
                 tree.merge_prev(prev);
             }
@@ -132,7 +136,9 @@ impl eframe::App for App {
             }
             AppState::Loaded(loaded) => {
                 handle_delete(loaded, ctx);
-                loaded.as_mut().show_panels(ctx, &mut self.show_legend);
+                loaded
+                    .as_mut()
+                    .show_panels(ctx, &mut self.show_legend, &mut self.on_disk);
             }
         }
 
@@ -176,13 +182,13 @@ impl eframe::App for App {
 }
 
 impl LoadedState {
-    fn show_panels(&mut self, ctx: &egui::Context, show_legend: &mut bool) {
-        self.show_status_bar(ctx, show_legend);
+    fn show_panels(&mut self, ctx: &egui::Context, show_legend: &mut bool, on_disk: &mut bool) {
+        self.show_status_bar(ctx, show_legend, on_disk);
         self.show_tree_panel(ctx);
         self.show_central_panel(ctx, *show_legend);
     }
 
-    fn show_status_bar(&mut self, ctx: &egui::Context, show_legend: &mut bool) {
+    fn show_status_bar(&mut self, ctx: &egui::Context, show_legend: &mut bool, on_disk: &mut bool) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!(
@@ -258,6 +264,17 @@ impl LoadedState {
                     }
                     ui.toggle_value(show_legend, "Legend")
                         .on_hover_text("Show or hide the legend (Cmd-L)");
+                    let size_btn = ui
+                        .toggle_value(on_disk, "On Disk")
+                        .on_hover_text("Bytes allocated on disk; off shows apparent (logical) size");
+                    if size_btn.changed() {
+                        self.tree.set_on_disk(*on_disk);
+                        // Child order changed, so drop index-path keyed state.
+                        self.selected = None;
+                        self.cached_layout_rect = None;
+                        self.treemap_texture = None;
+                        ctx.data_mut(|d| d.clear());
+                    }
                 });
             });
         });

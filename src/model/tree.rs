@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,9 +7,9 @@ use crate::scan::getattrlistbulk::{self, DirEntry};
 /// Index path from root to a node in the tree (e.g. [2, 0, 1] = root's 3rd child → 1st child → 2nd child).
 pub type TreePath = Vec<usize>;
 
-thread_local! {
-    static LOCAL_EXT_MAP: RefCell<HashMap<Box<str>, u64>> = RefCell::new(HashMap::new());
-}
+/// Hard-linked files seen during a scan: (dev, inode) -> id, and links seen per id.
+type Hardlinks = Mutex<(HashMap<(i32, u64), u32>, Vec<u32>)>;
+const NO_LINK: u32 = u32::MAX;
 
 fn raw_extension(name: &str) -> &str {
     match name.rsplit_once('.') {
@@ -39,6 +38,11 @@ pub struct FileNode {
     pub added: bool,
     /// Bytes of deleted entries in this subtree (a deleted node's own bytes live here).
     pub deleted_size: u64,
+    /// `size` / `deleted_size` in the inactive size mode (apparent vs on disk).
+    pub alt_size: u64,
+    pub alt_deleted_size: u64,
+    /// Hardlinks id from the scan, NO_LINK if the file has a single link.
+    hardlink: u32,
 }
 
 impl FileNode {
@@ -74,6 +78,8 @@ impl FileNode {
         self.deleted = true;
         self.deleted_size += self.size;
         self.size = 0;
+        self.alt_deleted_size += self.alt_size;
+        self.alt_size = 0;
         self.file_count = 0;
         self.dir_count = 0;
         for child in self.children.iter_mut() {
@@ -97,50 +103,39 @@ pub struct FileTree {
     pub extensions: Vec<(Box<str>, u64)>,
     /// Has deleted or added entries relative to the baseline scan.
     pub modified: bool,
+    /// `size` is bytes allocated on disk if true, else apparent (logical) size.
+    pub on_disk: bool,
 }
 
 impl FileTree {
     /// Build a file tree by scanning the given path using getattrlistbulk.
     pub fn scan(root: &Path) -> Self {
-        let ext_map = Mutex::new(HashMap::<Box<str>, u64>::new());
-        let root_node = build_root_node(root);
+        let links = Hardlinks::default();
+        let mut root_node = build_root_node(root, &links);
 
-        // Drain the main thread's local ext map
-        LOCAL_EXT_MAP.with(|m| {
-            let local = m.replace(HashMap::new());
-            if !local.is_empty() {
-                let mut global = ext_map.lock().unwrap_or_else(|e| e.into_inner());
-                for (k, v) in local {
-                    *global.entry(k).or_default() += v;
-                }
-            }
-        });
+        // Split each hard-linked file's bytes evenly over the links seen in this scan.
+        let (_, seen) = links.into_inner().unwrap_or_else(|e| e.into_inner());
+        if seen.iter().any(|&n| n > 1) {
+            split_hardlinks(&mut root_node, &seen);
+        }
 
-        // Drain all rayon worker thread local ext maps
-        rayon::broadcast(|_| {
-            LOCAL_EXT_MAP.with(|m| {
-                let local = m.replace(HashMap::new());
-                if !local.is_empty() {
-                    let mut global = ext_map.lock().unwrap_or_else(|e| e.into_inner());
-                    for (k, v) in local {
-                        *global.entry(k).or_default() += v;
-                    }
-                }
-            });
-        });
-
-        let mut extensions: Vec<(Box<str>, u64)> = ext_map
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-            .into_iter()
-            .collect();
-        extensions.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-
-        FileTree {
+        let mut tree = FileTree {
             root: root_node,
             root_path: root.display().to_string(),
-            extensions,
+            extensions: Vec::new(),
             modified: false,
+            on_disk: true,
+        };
+        tree.rebuild_extensions();
+        tree
+    }
+
+    /// Switch `size` between bytes on disk and apparent size, re-sorting by the new sizes.
+    pub fn set_on_disk(&mut self, on_disk: bool) {
+        if self.on_disk != on_disk {
+            self.on_disk = on_disk;
+            swap_sizes(&mut self.root);
+            self.rebuild_extensions();
         }
     }
 
@@ -162,11 +157,14 @@ impl FileTree {
         let Some(target) = self.root.resolve_path(path) else {
             return;
         };
-        let (size, files, dirs) = (target.size, target.file_count, target.dir_count);
+        let (size, alt, files, dirs) =
+            (target.size, target.alt_size, target.file_count, target.dir_count);
         let mut node = &mut self.root;
         for &idx in path {
             node.size = node.size.saturating_sub(size);
             node.deleted_size += size;
+            node.alt_size = node.alt_size.saturating_sub(alt);
+            node.alt_deleted_size += alt;
             node.file_count = node.file_count.saturating_sub(files);
             node.dir_count = node.dir_count.saturating_sub(dirs);
             node = &mut node.children[idx];
@@ -243,6 +241,7 @@ fn merge_prev(node: &mut FileNode, prev: FileNode) -> bool {
         }
     }
     node.deleted_size = children.iter().map(|c| c.deleted_size).sum();
+    node.alt_deleted_size = children.iter().map(|c| c.alt_deleted_size).sum();
     children.sort_unstable_by(|a, b| b.weight().cmp(&a.weight()));
     node.children = children.into();
     modified
@@ -263,6 +262,7 @@ fn collect_extensions(node: &FileNode, map: &mut HashMap<Box<str>, u64>) {
 fn clear_modifications(node: &mut FileNode) {
     node.added = false;
     node.deleted_size = 0;
+    node.alt_deleted_size = 0;
     let mut children = std::mem::take(&mut node.children).into_vec();
     children.retain(|c| !c.deleted);
     for child in children.iter_mut() {
@@ -272,7 +272,7 @@ fn clear_modifications(node: &mut FileNode) {
     node.children = children.into();
 }
 
-fn build_root_node(path: &Path) -> FileNode {
+fn build_root_node(path: &Path, links: &Hardlinks) -> FileNode {
     let fd = getattrlistbulk::open_dir(path);
     if fd < 0 {
         eprintln!(
@@ -281,7 +281,7 @@ fn build_root_node(path: &Path) -> FileNode {
         );
     }
     let name: Box<str> = path.display().to_string().into();
-    let node = build_node_fd(fd, name, &firmlink_skips(path));
+    let node = build_node_fd(fd, name, &firmlink_skips(path), links);
     getattrlistbulk::close_dir(fd);
     node
 }
@@ -306,7 +306,13 @@ fn firmlink_skips(root: &Path) -> Vec<PathBuf> {
 
 /// Build a FileNode from an already-opened directory fd.
 /// `node_name` is the display name for this node; `skips` are paths relative to it to omit.
-fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>, skips: &[PathBuf]) -> FileNode {
+/// Sizes start in on-disk mode: `size` is allocated bytes, `alt_size` apparent size.
+fn build_node_fd(
+    parent_fd: libc::c_int,
+    node_name: Box<str>,
+    skips: &[PathBuf],
+    links: &Hardlinks,
+) -> FileNode {
     use rayon::prelude::*;
 
     let entries = getattrlistbulk::scan_dir_entries_fd(parent_fd);
@@ -315,6 +321,7 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>, skips: &[PathBuf])
     let mut file_nodes: Vec<FileNode> = Vec::new();
     let mut dir_names: Vec<&DirEntry> = Vec::new();
     let mut total_size: u64 = 0;
+    let mut total_alt: u64 = 0;
     let mut total_file_count: u64 = 0;
 
     for entry in &entries {
@@ -323,21 +330,25 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>, skips: &[PathBuf])
                 dir_names.push(entry);
             }
         } else {
-            total_size += entry.file_size;
+            total_size += entry.alloc_size;
+            total_alt += entry.file_size;
             total_file_count += 1;
-            LOCAL_EXT_MAP.with(|m| {
-                let mut map = m.borrow_mut();
-                let ext = raw_extension(&entry.name);
-                let key: Box<str> = if ext.is_empty() {
-                    "(no ext)".into()
-                } else {
-                    ext.into()
-                };
-                *map.entry(key).or_default() += entry.file_size;
+            let hardlink = entry.hardlink.map_or(NO_LINK, |key| {
+                let mut guard = links.lock().unwrap_or_else(|e| e.into_inner());
+                let (ids, seen) = &mut *guard;
+                let id = *ids.entry(key).or_insert_with(|| {
+                    seen.push(0);
+                    (seen.len() - 1) as u32
+                });
+                seen[id as usize] += 1;
+                id
             });
             file_nodes.push(FileNode {
                 name: entry.name.clone(),
-                size: entry.file_size,
+                size: entry.alloc_size,
+                alt_size: entry.file_size,
+                alt_deleted_size: 0,
+                hardlink,
                 is_dir: false,
                 children: Box::new([]),
                 rect: treemap::Rect::new(),
@@ -357,7 +368,7 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>, skips: &[PathBuf])
             .filter_map(|s| s.strip_prefix(&*entry.name).ok().map(Path::to_path_buf))
             .collect();
         let child_fd = getattrlistbulk::openat_dir(parent_fd, &entry.name);
-        let node = build_node_fd(child_fd, entry.name.clone(), &child_skips);
+        let node = build_node_fd(child_fd, entry.name.clone(), &child_skips, links);
         getattrlistbulk::close_dir(child_fd);
         node
     };
@@ -371,6 +382,7 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>, skips: &[PathBuf])
     let mut total_dir_count: u64 = 0;
     for child in &dir_nodes {
         total_size += child.size;
+        total_alt += child.alt_size;
         total_file_count += child.file_count;
         total_dir_count += child.dir_count;
     }
@@ -392,5 +404,41 @@ fn build_node_fd(parent_fd: libc::c_int, node_name: Box<str>, skips: &[PathBuf])
         deleted: false,
         added: false,
         deleted_size: 0,
+        alt_size: total_alt,
+        alt_deleted_size: 0,
+        hardlink: NO_LINK,
     }
+}
+
+/// Divide hard-linked files' sizes by links seen, recomputing dir totals.
+fn split_hardlinks(node: &mut FileNode, seen: &[u32]) {
+    if node.hardlink != NO_LINK {
+        let n = seen[node.hardlink as usize] as u64;
+        node.size /= n;
+        node.alt_size /= n;
+    }
+    if node.is_dir {
+        let mut children = std::mem::take(&mut node.children).into_vec();
+        node.size = 0;
+        node.alt_size = 0;
+        for child in children.iter_mut() {
+            split_hardlinks(child, seen);
+            node.size += child.size;
+            node.alt_size += child.alt_size;
+        }
+        children.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+        node.children = children.into();
+    }
+}
+
+/// Swap active and inactive size modes throughout the subtree, re-sorting by weight.
+fn swap_sizes(node: &mut FileNode) {
+    std::mem::swap(&mut node.size, &mut node.alt_size);
+    std::mem::swap(&mut node.deleted_size, &mut node.alt_deleted_size);
+    let mut children = std::mem::take(&mut node.children).into_vec();
+    for child in children.iter_mut() {
+        swap_sizes(child);
+    }
+    children.sort_unstable_by(|a, b| b.weight().cmp(&a.weight()));
+    node.children = children.into();
 }
