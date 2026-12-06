@@ -127,6 +127,12 @@ pub fn show(
                 format!("{}\n{}", full_path, format_size(node.size))
             };
             egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), response.id.with("tip"), |ui| {
+                // Wrap only past tooltip_width, not at the space left right of the pointer.
+                let one_line = egui::WidgetText::from(tip.as_str())
+                    .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+                    .size()
+                    .x;
+                ui.set_min_width(one_line.min(ui.spacing().tooltip_width));
                 ui.label(tip);
             });
         }
@@ -136,7 +142,8 @@ pub fn show(
     if let Some(sel_path) = selected
         && let Some(node) = resolve_path(&tree.root, sel_path)
     {
-        let r = to_egui_rect(&node.rect);
+        // Keep the outside stroke within the canvas so edge blocks still show it.
+        let r = to_egui_rect(&node.rect).intersect(canvas.shrink(2.0));
         if r.width() > 0.0 && r.height() > 0.0 {
             painter.rect_stroke(
                 r,
@@ -344,7 +351,8 @@ fn resolve_path<'a>(root: &'a FileNode, path: &[usize]) -> Option<&'a FileNode> 
 }
 
 fn build_path(root: &FileNode, path: &[usize]) -> String {
-    let mut parts = vec![&*root.name];
+    // Trim so a "/" root doesn't give "//Users".
+    let mut parts = vec![root.name.trim_end_matches('/')];
     let mut node = root;
     for &idx in path {
         if let Some(child) = node.children.get(idx) {

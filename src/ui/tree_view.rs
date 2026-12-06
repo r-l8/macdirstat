@@ -6,7 +6,6 @@ use crate::format_size;
 use crate::model::color::{ADDED, DELETED};
 use crate::model::tree::{FileNode, TreePath};
 
-const MAX_RENDERED_ITEMS: usize = 2000;
 const SIZE_COL_WIDTH: f32 = 55.0;
 const SIZE_COL_MARGIN: f32 = 8.0;
 const FADE_WIDTH: f32 = 30.0;
@@ -79,7 +78,6 @@ pub fn show(ui: &mut egui::Ui, root: &FileNode, selected: &mut Option<TreePath>)
     let mut ctx = TreeCtx {
         selected,
         current_path: Vec::new(),
-        rendered: 0,
         visible_paths: Vec::new(),
         row_index: 0,
         panel_fill: frame_fill,
@@ -192,7 +190,6 @@ fn expand_to_path(ctx: &egui::Context, path: &[usize]) {
 struct TreeCtx<'a> {
     selected: &'a mut Option<Vec<usize>>,
     current_path: Vec<usize>,
-    rendered: usize,
     visible_paths: Vec<TreePath>,
     row_index: usize,
     panel_fill: Color32,
@@ -218,12 +215,15 @@ impl<'a> TreeCtx<'a> {
         };
         let width = self.scroll_right - self.frame_left;
         let bg_rect = Rect::from_min_size(pos2(self.frame_left, y), vec2(width, 20.0));
+        self.row_index += 1;
+        if !ui.is_rect_visible(bg_rect) {
+            return;
+        }
         ui.painter().rect_filled(bg_rect, 0.0, bg);
         if is_selected {
             let sel_color = ui.visuals().selection.bg_fill;
             ui.painter().rect_filled(bg_rect, 0.0, sel_color);
         }
-        self.row_index += 1;
 
         // Registered before the row's own widgets so the collapse triangle, which is
         // added later and is a smaller target, still wins inside its own rect.
@@ -333,11 +333,6 @@ impl<'a> TreeCtx<'a> {
     }
 
     fn show_node(&mut self, ui: &mut egui::Ui, node: &FileNode, depth: usize) {
-        if self.rendered >= MAX_RENDERED_ITEMS {
-            return;
-        }
-        self.rendered += 1;
-
         let mut is_selected = self.selected.as_ref() == Some(&self.current_path);
 
         // Record this path as visible for arrow key navigation
@@ -351,6 +346,9 @@ impl<'a> TreeCtx<'a> {
         };
 
         let y_before = ui.cursor().min.y;
+        // Off-screen rows only take up space; skipping their text keeps huge trees cheap.
+        let clip = ui.clip_rect();
+        let visible = y_before < clip.bottom() && y_before + 20.0 > clip.top();
 
         // Center the row vertically, and scroll horizontally so two levels of parent
         // indentation stay visible left of it. A rect one clip-width wide centered
@@ -419,13 +417,7 @@ impl<'a> TreeCtx<'a> {
                     ui.allocate_exact_size(vec2(w, avail.y), egui::Sense::hover());
                 })
                 .body(|ui| {
-                    let remaining = node.children.len();
                     for (i, child) in node.children.iter().enumerate() {
-                        if self.rendered >= MAX_RENDERED_ITEMS {
-                            let skipped = remaining - i;
-                            ui.label(format!("... and {} more items", skipped));
-                            break;
-                        }
                         self.current_path.push(i);
                         self.show_node(ui, child, depth + 1);
                         self.current_path.pop();
@@ -433,14 +425,16 @@ impl<'a> TreeCtx<'a> {
                 });
 
             // Paint name with foreground fade and size for header row
-            self.paint_name_faded(
-                ui,
-                pos2(name_x.get(), header_row_y + 10.0),
-                &name_owned,
-                is_sel,
-                mark_color(node),
-            );
-            self.paint_size(ui, header_row_y + 10.0, node, is_sel);
+            if visible {
+                self.paint_name_faded(
+                    ui,
+                    pos2(name_x.get(), header_row_y + 10.0),
+                    &name_owned,
+                    is_sel,
+                    mark_color(node),
+                );
+                self.paint_size(ui, header_row_y + 10.0, node, is_sel);
+            }
         } else {
             self.paint_row_bg(ui, is_selected);
 
@@ -468,14 +462,16 @@ impl<'a> TreeCtx<'a> {
             });
 
             // Paint name with foreground fade and size
-            self.paint_name_faded(
-                ui,
-                pos2(name_x.get(), y_before + 10.0),
-                display_name,
-                is_selected,
-                mark_color(node),
-            );
-            self.paint_size(ui, y_before + 10.0, node, is_selected);
+            if visible {
+                self.paint_name_faded(
+                    ui,
+                    pos2(name_x.get(), y_before + 10.0),
+                    display_name,
+                    is_selected,
+                    mark_color(node),
+                );
+                self.paint_size(ui, y_before + 10.0, node, is_selected);
+            }
         }
     }
 }

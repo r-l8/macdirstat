@@ -96,7 +96,7 @@ impl eframe::App for App {
                 path.display()
             )));
             // cause the tree view to refresh
-            ctx.data_mut(|d| d.clear());
+            reset_tree_state(ctx);
             self.state = AppState::Loaded(Box::new(LoadedState {
                 tree,
                 color_map,
@@ -260,7 +260,7 @@ impl LoadedState {
                         self.selected = None;
                         self.cached_layout_rect = None;
                         self.treemap_texture = None;
-                        ctx.data_mut(|d| d.clear());
+                        reset_tree_state(ctx);
                     }
                     ui.toggle_value(show_legend, "Legend")
                         .on_hover_text("Show or hide the legend (Cmd-L)");
@@ -273,7 +273,7 @@ impl LoadedState {
                         self.selected = None;
                         self.cached_layout_rect = None;
                         self.treemap_texture = None;
-                        ctx.data_mut(|d| d.clear());
+                        reset_tree_state(ctx);
                     }
                 });
             });
@@ -589,6 +589,21 @@ fn next_selection_after_delete(
 }
 
 /// Open another independent window by launching a new process of this binary.
+/// Drop egui memory keyed by tree index paths (expand state, last selection),
+/// keeping the user-set panel widths.
+fn reset_tree_state(ctx: &egui::Context) {
+    use egui::containers::panel::PanelState;
+    let panels = ["tree_view", "legend"].map(|n| (egui::Id::new(n), PanelState::load(ctx, egui::Id::new(n))));
+    ctx.data_mut(|d| {
+        d.clear();
+        for (id, state) in panels {
+            if let Some(state) = state {
+                d.insert_persisted(id, state);
+            }
+        }
+    });
+}
+
 fn spawn_window(path: Option<&Path>) {
     let result = std::env::current_exe().and_then(|exe| {
         std::process::Command::new(exe).args(path).spawn()
