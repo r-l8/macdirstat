@@ -151,12 +151,13 @@ pub fn show(
 fn layout_node(node: &mut FileNode, bounds: treemap::Rect) {
     node.rect = bounds;
 
-    if node.children.is_empty() || node.weight() == 0 {
+    if node.children.is_empty() {
         return;
     }
 
-    let mut items: Vec<MapItem> = node
-        .children
+    // Zero weights make the crate emit NaN rects; they sort last, so lay out only the rest.
+    let n = node.children.iter().take_while(|c| c.weight() > 0).count();
+    let mut items: Vec<MapItem> = node.children[..n]
         .iter()
         .map(|c| MapItem::with_size(c.weight() as f64))
         .collect();
@@ -167,6 +168,9 @@ fn layout_node(node: &mut FileNode, bounds: treemap::Rect) {
     for (child, item) in node.children.iter_mut().zip(items.iter()) {
         let b: treemap::Rect = *item.bounds();
         layout_node(child, b);
+    }
+    for child in node.children[n..].iter_mut() {
+        layout_node(child, treemap::Rect::from_points(bounds.x, bounds.y, 0.0, 0.0));
     }
 }
 
