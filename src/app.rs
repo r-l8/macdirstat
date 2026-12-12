@@ -554,8 +554,14 @@ fn handle_context_menu(loaded: &mut LoadedState) {
     else {
         return;
     };
-    if finder_context_menu(&target.fs_path) {
-        execute_delete(loaded, &target, true);
+    match finder_context_menu(&target.fs_path) {
+        Some(MenuAction::Trash) => execute_delete(loaded, &target, true),
+        Some(MenuAction::Delete)
+            if native_confirm_delete(target.name(), target.size, &target.fs_path, target.is_dir) =>
+        {
+            execute_delete(loaded, &target, false)
+        }
+        _ => {}
     }
 }
 
@@ -658,17 +664,20 @@ enum MenuAction {
     Open,
     OpenWith(String),
     Trash,
+    Delete,
     Info,
     QuickLook,
     Copy,
     CopyPath,
     Share,
     Reveal,
+    /// Service name as NSPerformService takes it.
+    Service(String),
 }
 
-/// Native Finder-style context menu at the mouse for `path`. Runs the picked
-/// action, except Move to Trash: returns true so the caller trashes and updates the tree.
-fn finder_context_menu(path: &Path) -> bool {
+/// Native Finder-style context menu at the mouse for `path`. Runs the picked action,
+/// except Trash and Delete, which are returned for the caller to apply to the tree.
+fn finder_context_menu(path: &Path) -> Option<MenuAction> {
     use crate::objc_ffi::*;
     use std::ffi::CStr;
     use std::ptr::null_mut;
@@ -714,10 +723,14 @@ fn finder_context_menu(path: &Path) -> bool {
             add_item(m, sel(c"addItemWithTitle:action:keyEquivalent:"), nsstring(title), action, nsstring(""))
         };
         let mut items: Vec<(Id, MenuAction)> = Vec::new();
-        let mut add = |m: Id, title: &str, act: MenuAction| {
+        let mut add = |m: Id, title: &str, image: Id, act: MenuAction| {
             let it = new_item(m, title, pick_sel);
             send1(it, sel(c"setTarget:"), target);
+            send1(it, sel(c"setImage:"), image);
             items.push((it, act));
+        };
+        let symbol = |name: &str| {
+            send2(cls(c"NSImage"), sel(c"imageWithSystemSymbolName:accessibilityDescription:"), nsstring(name), null_mut())
         };
         let sep = |m: Id| {
             send1(m, sel(c"addItem:"), send0(cls(c"NSMenuItem"), sel(c"separatorItem")));
@@ -725,11 +738,17 @@ fn finder_context_menu(path: &Path) -> bool {
 
         let menu = send0(cls(c"NSMenu"), sel(c"new"));
         let ws = send0(cls(c"NSWorkspace"), sel(c"sharedWorkspace"));
+        let app_icon = |app: &str| {
+            let icon = send1(ws, sel(c"iconForFile:"), nsstring(app));
+            let set_size: unsafe extern "C" fn(Id, Sel, NSPoint) = msg_fn();
+            set_size(icon, sel(c"setSize:"), NSPoint { x: 16.0, y: 16.0 });
+            icon
+        };
         let fm = send0(cls(c"NSFileManager"), sel(c"defaultManager"));
         let url = file_url(path);
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
 
-        add(menu, "Open", MenuAction::Open);
+        add(menu, "Open", symbol("arrow.up.forward.app"), MenuAction::Open);
         let apps = send1(ws, sel(c"URLsForApplicationsToOpenURL:"), url);
         let n = send0(apps, sel(c"count")) as usize;
         if n > 0 {
@@ -742,21 +761,35 @@ fn finder_context_menu(path: &Path) -> bool {
                 if app == default {
                     title.push_str(" (default)");
                 }
-                add(sub, &title, MenuAction::OpenWith(app));
+                add(sub, &title, app_icon(&app), MenuAction::OpenWith(app));
             }
-            send2_void(menu, sel(c"setSubmenu:forItem:"), sub, new_item(menu, "Open With", null_mut()));
+            let it = new_item(menu, "Open With", null_mut());
+            send1(it, sel(c"setImage:"), symbol("square.grid.2x2"));
+            send2_void(menu, sel(c"setSubmenu:forItem:"), sub, it);
         }
         sep(menu);
-        add(menu, "Move to Trash", MenuAction::Trash);
+        add(menu, "Move to Trash", symbol("trash"), MenuAction::Trash);
+        add(menu, "Delete Permanently...", symbol("xmark.bin"), MenuAction::Delete);
         sep(menu);
-        add(menu, "Get Info", MenuAction::Info);
-        add(menu, &format!("Quick Look \"{name}\""), MenuAction::QuickLook);
+        add(menu, "Get Info", symbol("info.circle"), MenuAction::Info);
+        add(menu, &format!("Quick Look \"{name}\""), symbol("eye"), MenuAction::QuickLook);
         sep(menu);
-        add(menu, &format!("Copy \"{name}\""), MenuAction::Copy);
-        add(menu, "Copy as Pathname", MenuAction::CopyPath);
-        add(menu, "Share...", MenuAction::Share);
+        add(menu, &format!("Copy \"{name}\""), symbol("doc.on.doc"), MenuAction::Copy);
+        add(menu, "Copy as Pathname", symbol("doc.on.clipboard"), MenuAction::CopyPath);
+        add(menu, "Share...", symbol("square.and.arrow.up"), MenuAction::Share);
         sep(menu);
-        add(menu, "Reveal in Finder", MenuAction::Reveal);
+        add(menu, "Reveal in Finder", symbol("folder"), MenuAction::Reveal);
+        let services = file_services(path);
+        if !services.is_empty() {
+            sep(menu);
+            let sub = send0(cls(c"NSMenu"), sel(c"new"));
+            for (title, service, app) in services {
+                add(sub, &title, app_icon(&app), MenuAction::Service(service));
+            }
+            let it = new_item(menu, "Services", null_mut());
+            send1(it, sel(c"setImage:"), symbol("gearshape"));
+            send2_void(menu, sel(c"setSubmenu:forItem:"), sub, it);
+        }
 
         // Blocks in a nested event loop until the menu closes.
         let mouse_loc: unsafe extern "C" fn(Id, Sel) -> NSPoint = msg_fn();
@@ -765,9 +798,7 @@ fn finder_context_menu(path: &Path) -> bool {
         PICKED.store(0, Ordering::Relaxed);
         popup(menu, sel(c"popUpMenuPositioningItem:atLocation:inView:"), null_mut(), at, null_mut());
         let picked = PICKED.load(Ordering::Relaxed) as Id;
-        let Some((_, act)) = items.into_iter().find(|(it, _)| *it == picked) else {
-            return false;
-        };
+        let (_, act) = items.into_iter().find(|(it, _)| *it == picked)?;
 
         let run = |cmd: &str, args: &[&std::ffi::OsStr]| {
             match std::process::Command::new(cmd)
@@ -786,7 +817,7 @@ fn finder_context_menu(path: &Path) -> bool {
         match act {
             MenuAction::Open => run("open", &[p]),
             MenuAction::OpenWith(app) => run("open", &["-a".as_ref(), app.as_ref(), p]),
-            MenuAction::Trash => return true,
+            MenuAction::Trash | MenuAction::Delete => return Some(act),
             // No public API for Finder's info window; ask Finder over Apple Events.
             MenuAction::Info => run("osascript", &[
                 "-e".as_ref(), "on run argv".as_ref(),
@@ -804,7 +835,8 @@ fn finder_context_menu(path: &Path) -> bool {
             }
             MenuAction::Share => {
                 // Anchor the share picker where the menu was opened.
-                let win = send0(send0(cls(c"NSApplication"), sel(c"sharedApplication")), sel(c"keyWindow"));
+                let app = send0(cls(c"NSApplication"), sel(c"sharedApplication"));
+                let win = send0(app, sel(c"keyWindow"));
                 let view = send0(win, sel(c"contentView"));
                 if !view.is_null() {
                     let from_screen: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint = msg_fn();
@@ -819,9 +851,105 @@ fn finder_context_menu(path: &Path) -> bool {
                 }
             }
             MenuAction::Reveal => reveal_in_finder(path),
+            MenuAction::Service(service) => {
+                let pb = send0(cls(c"NSPasteboard"), sel(c"pasteboardWithUniqueName"));
+                send0(pb, sel(c"clearContents"));
+                send1(pb, sel(c"writeObjects:"), send1(cls(c"NSArray"), sel(c"arrayWithObject:"), url));
+                unsafe extern "C" {
+                    fn NSPerformService(item: Id, pboard: Id) -> bool;
+                }
+                if !NSPerformService(nsstring(&service), pb) {
+                    eprintln!("Service {service:?} failed");
+                }
+            }
         }
     }
-    false
+    None
+}
+
+/// Services Finder would show for `path`, as (title, service name, app path), from
+/// the pbs registry: entries declaring NSSendFileTypes the item conforms to, plus
+/// generic file takers that have NSRequiredContext (without it they're off by default).
+fn file_services(path: &Path) -> Vec<(String, String, String)> {
+    use crate::objc_ffi::*;
+    use std::ffi::{CStr, c_void};
+    use std::ptr::null_mut;
+
+    let Ok(out) = std::process::Command::new("/System/Library/CoreServices/pbs")
+        .arg("-dump_pboard")
+        .output()
+    else {
+        return Vec::new();
+    };
+    // OpenStep plist, except NSUUID values are NSData descriptions it can't parse.
+    let text: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap_or("")
+        .lines()
+        .filter(|l| !l.contains("NSUUID = "))
+        .collect();
+
+    let mut found = Vec::new();
+    unsafe {
+        let sel = |s: &CStr| sel_registerName(s.as_ptr());
+        let cls = |s: &CStr| objc_getClass(s.as_ptr());
+        let rs = |s: Id| {
+            let p = send0(s, sel(c"UTF8String")) as *const i8;
+            if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+        };
+        let at: unsafe extern "C" fn(Id, Sel, usize) -> Id = msg_fn();
+        let get = |d: Id, k: &str| send1(d, sel(c"objectForKey:"), nsstring(k));
+        let len = |a: Id| send0(a, sel(c"count")) as usize;
+        let is_array: unsafe extern "C" fn(Id, Sel, Id) -> bool = msg_fn();
+        let strs = |a: Id| {
+            if a.is_null() || !is_array(a, sel(c"isKindOfClass:"), cls(c"NSArray")) {
+                return Vec::new();
+            }
+            (0..len(a)).map(|i| rs(at(a, sel(c"objectAtIndex:"), i))).collect::<Vec<_>>()
+        };
+
+        let data_fn: unsafe extern "C" fn(Id, Sel, usize) -> Id = msg_fn();
+        let data = data_fn(nsstring(&text.join("\n")), sel(c"dataUsingEncoding:"), 4); // UTF-8
+        let parse: unsafe extern "C" fn(Id, Sel, Id, usize, *mut c_void, *mut Id) -> Id = msg_fn();
+        let entries = parse(
+            cls(c"NSPropertyListSerialization"),
+            sel(c"propertyListWithData:options:format:error:"),
+            data, 0, null_mut(), null_mut(),
+        );
+
+        let get_res: unsafe extern "C" fn(Id, Sel, *mut Id, Id, *mut Id) -> bool = msg_fn();
+        let mut ctype: Id = null_mut();
+        get_res(file_url(path), sel(c"getResourceValue:forKey:error:"), &mut ctype, nsstring("NSURLContentTypeKey"), null_mut());
+        let conforms: unsafe extern "C" fn(Id, Sel, Id) -> bool = msg_fn();
+
+        for i in 0..len(entries) {
+            let e = at(entries, sel(c"objectAtIndex:"), i);
+            let item = get(e, "NSMenuItem");
+            if item.is_null() || len(get(e, "NSReturnTypes")) > 0 {
+                continue;
+            }
+            let file_types = strs(get(e, "NSSendFileTypes"));
+            let ok = if file_types.is_empty() {
+                !get(e, "NSRequiredContext").is_null()
+                    && strs(get(e, "NSSendTypes")).iter().any(|t| t == "NSFilenamesPboardType" || t == "public.file-url")
+            } else {
+                file_types.iter().any(|t| {
+                    let ut = send1(cls(c"UTType"), sel(c"typeWithIdentifier:"), nsstring(t));
+                    !ctype.is_null() && !ut.is_null() && conforms(ctype, sel(c"conformsToType:"), ut)
+                })
+            };
+            if !ok {
+                continue;
+            }
+            let service = rs(get(item, "default"));
+            let en = rs(get(item, "en"));
+            let title = if en.is_empty() { &service } else { &en };
+            let title = title.rsplit('/').next().unwrap_or(title).to_string();
+            found.push((title, service, rs(get(e, "NSBundlePath"))));
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn file_url(path: &Path) -> crate::objc_ffi::Id {

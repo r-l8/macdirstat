@@ -29,6 +29,12 @@ pub(crate) unsafe fn send1(obj: Id, sel: Sel, a: Id) -> Id {
     unsafe { f(obj, sel, a) }
 }
 
+pub(crate) unsafe fn send2(obj: Id, sel: Sel, a: Id, b: Id) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
+        unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(obj, sel, a, b) }
+}
+
 pub(crate) unsafe fn send2_void(obj: Id, sel: Sel, a: Id, b: Id) {
     let f: unsafe extern "C" fn(Id, Sel, Id, Id) =
         unsafe { std::mem::transmute(objc_msgSend as *const ()) };
