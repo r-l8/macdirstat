@@ -45,7 +45,7 @@ impl App {
     pub fn new(_cc: &eframe::CreationContext<'_>, initial_path: Option<String>) -> Self {
         let mut app = Self {
             state: AppState::WaitingForPicker { frames: 2 },
-            show_legend: true,
+            show_legend: false,
             on_disk: true,
             #[cfg(target_os = "macos")]
             about_configured: false,
