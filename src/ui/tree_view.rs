@@ -31,7 +31,12 @@ pub fn show_branding(ui: &mut egui::Ui) {
     });
 }
 
-pub fn show(ui: &mut egui::Ui, root: &FileNode, selected: &mut Option<TreePath>) {
+pub fn show(
+    ui: &mut egui::Ui,
+    root: &FileNode,
+    selected: &mut Option<TreePath>,
+    context_menu: &mut bool,
+) {
     show_branding(ui);
     ui.add_space(4.0);
 
@@ -77,6 +82,7 @@ pub fn show(ui: &mut egui::Ui, root: &FileNode, selected: &mut Option<TreePath>)
 
     let mut ctx = TreeCtx {
         selected,
+        context_menu,
         current_path: Vec::new(),
         visible_paths: Vec::new(),
         row_index: 0,
@@ -189,6 +195,7 @@ fn expand_to_path(ctx: &egui::Context, path: &[usize]) {
 
 struct TreeCtx<'a> {
     selected: &'a mut Option<Vec<usize>>,
+    context_menu: &'a mut bool,
     current_path: Vec<usize>,
     visible_paths: Vec<TreePath>,
     row_index: usize,
@@ -228,8 +235,10 @@ impl<'a> TreeCtx<'a> {
         // Registered before the row's own widgets so the collapse triangle, which is
         // added later and is a smaller target, still wins inside its own rect.
         let id = Id::new(("tree_row", self.current_path.as_slice()));
-        if ui.interact(bg_rect, id, egui::Sense::click()).clicked() {
+        let resp = ui.interact(bg_rect, id, egui::Sense::click());
+        if resp.clicked() || resp.secondary_clicked() {
             *self.selected = Some(self.current_path.clone());
+            *self.context_menu |= resp.secondary_clicked();
         }
     }
 

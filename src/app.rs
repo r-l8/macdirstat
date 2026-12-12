@@ -37,6 +37,8 @@ struct LoadedState {
     cached_layout_rect: Option<egui::Rect>,
     treemap_texture: Option<egui::TextureHandle>,
     pending_scan: Option<PathBuf>,
+    /// Right-click seen last frame; the menu pops up once the selection is painted.
+    context_menu: bool,
 }
 
 impl App {
@@ -105,6 +107,7 @@ impl eframe::App for App {
                 cached_layout_rect: None,
                 treemap_texture: None,
                 pending_scan: None,
+                context_menu: false,
             }));
         }
 
@@ -136,9 +139,13 @@ impl eframe::App for App {
             }
             AppState::Loaded(loaded) => {
                 handle_delete(loaded, ctx);
+                handle_context_menu(loaded);
                 loaded
                     .as_mut()
                     .show_panels(ctx, &mut self.show_legend, &mut self.on_disk);
+                if loaded.context_menu {
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -236,7 +243,7 @@ impl LoadedState {
                             target.is_dir,
                         )
                     {
-                        execute_delete(self, &target);
+                        execute_delete(self, &target, false);
                     }
 
                     let reveal_btn = ui.add_enabled(
@@ -290,7 +297,7 @@ impl LoadedState {
                     .inner_margin(egui::Margin::from(8)),
             )
             .show(ctx, |ui| {
-                ui::tree_view::show(ui, &self.tree.root, &mut self.selected);
+                ui::tree_view::show(ui, &self.tree.root, &mut self.selected, &mut self.context_menu);
             });
     }
 
@@ -323,6 +330,7 @@ impl LoadedState {
                         ui,
                         &mut self.tree,
                         &mut self.selected,
+                        &mut self.context_menu,
                         &self.color_map,
                         &mut self.cached_layout_rect,
                         &mut self.treemap_texture,
@@ -531,11 +539,30 @@ fn handle_delete(loaded: &mut LoadedState, ctx: &egui::Context) {
     {
         return;
     }
-    execute_delete(loaded, &target);
+    execute_delete(loaded, &target, false);
 }
 
-fn execute_delete(loaded: &mut LoadedState, target: &DeleteTarget) {
-    let result = if target.is_dir {
+/// Pop up the Finder-style menu for the right-clicked (now selected) item.
+fn handle_context_menu(loaded: &mut LoadedState) {
+    if !std::mem::take(&mut loaded.context_menu) {
+        return;
+    }
+    let Some(target) = loaded
+        .selected
+        .as_ref()
+        .and_then(|sp| DeleteTarget::from_selection(&loaded.tree, sp))
+    else {
+        return;
+    };
+    if finder_context_menu(&target.fs_path) {
+        execute_delete(loaded, &target, true);
+    }
+}
+
+fn execute_delete(loaded: &mut LoadedState, target: &DeleteTarget, trash: bool) {
+    let result = if trash {
+        move_to_trash(&target.fs_path)
+    } else if target.is_dir {
         std::fs::remove_dir_all(&target.fs_path)
     } else {
         std::fs::remove_file(&target.fs_path)
@@ -624,6 +651,201 @@ fn reveal_in_finder(path: &std::path::Path) {
         .spawn()
     {
         eprintln!("Failed to reveal {:?} in Finder: {}", path, e);
+    }
+}
+
+enum MenuAction {
+    Open,
+    OpenWith(String),
+    Trash,
+    Info,
+    QuickLook,
+    Copy,
+    CopyPath,
+    Share,
+    Reveal,
+}
+
+/// Native Finder-style context menu at the mouse for `path`. Runs the picked
+/// action, except Move to Trash: returns true so the caller trashes and updates the tree.
+fn finder_context_menu(path: &Path) -> bool {
+    use crate::objc_ffi::*;
+    use std::ffi::CStr;
+    use std::ptr::null_mut;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    struct NSRect {
+        origin: NSPoint,
+        size: NSPoint,
+    }
+
+    // Target for every item's `pick:` action; records the chosen item.
+    static PICKED: AtomicUsize = AtomicUsize::new(0);
+    static TARGET: OnceLock<usize> = OnceLock::new();
+    extern "C" fn pick(_this: Id, _cmd: Sel, sender: Id) {
+        PICKED.store(sender as usize, Ordering::Relaxed);
+    }
+
+    unsafe {
+        let sel = |s: &CStr| sel_registerName(s.as_ptr());
+        let cls = |s: &CStr| objc_getClass(s.as_ptr());
+        let rs = |s: Id| {
+            let p = send0(s, sel(c"UTF8String")) as *const i8;
+            if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+        };
+        let pick_sel = sel(c"pick:");
+        let target = *TARGET.get_or_init(|| {
+            let c = objc_allocateClassPair(cls(c"NSObject"), c"MDSMenuTarget".as_ptr(), 0);
+            class_addMethod(c, pick_sel, pick as *const (), c"v@:@".as_ptr());
+            objc_registerClassPair(c);
+            send0(c, sel(c"new")) as usize
+        }) as Id;
+
+        let add_item: unsafe extern "C" fn(Id, Sel, Id, Sel, Id) -> Id = msg_fn();
+        let new_item = |m: Id, title: &str, action: Sel| {
+            add_item(m, sel(c"addItemWithTitle:action:keyEquivalent:"), nsstring(title), action, nsstring(""))
+        };
+        let mut items: Vec<(Id, MenuAction)> = Vec::new();
+        let mut add = |m: Id, title: &str, act: MenuAction| {
+            let it = new_item(m, title, pick_sel);
+            send1(it, sel(c"setTarget:"), target);
+            items.push((it, act));
+        };
+        let sep = |m: Id| {
+            send1(m, sel(c"addItem:"), send0(cls(c"NSMenuItem"), sel(c"separatorItem")));
+        };
+
+        let menu = send0(cls(c"NSMenu"), sel(c"new"));
+        let ws = send0(cls(c"NSWorkspace"), sel(c"sharedWorkspace"));
+        let fm = send0(cls(c"NSFileManager"), sel(c"defaultManager"));
+        let url = file_url(path);
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+
+        add(menu, "Open", MenuAction::Open);
+        let apps = send1(ws, sel(c"URLsForApplicationsToOpenURL:"), url);
+        let n = send0(apps, sel(c"count")) as usize;
+        if n > 0 {
+            let at: unsafe extern "C" fn(Id, Sel, usize) -> Id = msg_fn();
+            let default = rs(send0(send1(ws, sel(c"URLForApplicationToOpenURL:"), url), sel(c"path")));
+            let sub = send0(cls(c"NSMenu"), sel(c"new"));
+            for i in 0..n {
+                let app = rs(send0(at(apps, sel(c"objectAtIndex:"), i), sel(c"path")));
+                let mut title = rs(send1(fm, sel(c"displayNameAtPath:"), nsstring(&app)));
+                if app == default {
+                    title.push_str(" (default)");
+                }
+                add(sub, &title, MenuAction::OpenWith(app));
+            }
+            send2_void(menu, sel(c"setSubmenu:forItem:"), sub, new_item(menu, "Open With", null_mut()));
+        }
+        sep(menu);
+        add(menu, "Move to Trash", MenuAction::Trash);
+        sep(menu);
+        add(menu, "Get Info", MenuAction::Info);
+        add(menu, &format!("Quick Look \"{name}\""), MenuAction::QuickLook);
+        sep(menu);
+        add(menu, &format!("Copy \"{name}\""), MenuAction::Copy);
+        add(menu, "Copy as Pathname", MenuAction::CopyPath);
+        add(menu, "Share...", MenuAction::Share);
+        sep(menu);
+        add(menu, "Reveal in Finder", MenuAction::Reveal);
+
+        // Blocks in a nested event loop until the menu closes.
+        let mouse_loc: unsafe extern "C" fn(Id, Sel) -> NSPoint = msg_fn();
+        let at = mouse_loc(cls(c"NSEvent"), sel(c"mouseLocation"));
+        let popup: unsafe extern "C" fn(Id, Sel, Id, NSPoint, Id) = msg_fn();
+        PICKED.store(0, Ordering::Relaxed);
+        popup(menu, sel(c"popUpMenuPositioningItem:atLocation:inView:"), null_mut(), at, null_mut());
+        let picked = PICKED.load(Ordering::Relaxed) as Id;
+        let Some((_, act)) = items.into_iter().find(|(it, _)| *it == picked) else {
+            return false;
+        };
+
+        let run = |cmd: &str, args: &[&std::ffi::OsStr]| {
+            match std::process::Command::new(cmd)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    std::thread::spawn(move || child.wait());
+                }
+                Err(e) => eprintln!("Failed to run {cmd}: {e}"),
+            }
+        };
+        let p = path.as_os_str();
+        match act {
+            MenuAction::Open => run("open", &[p]),
+            MenuAction::OpenWith(app) => run("open", &["-a".as_ref(), app.as_ref(), p]),
+            MenuAction::Trash => return true,
+            // No public API for Finder's info window; ask Finder over Apple Events.
+            MenuAction::Info => run("osascript", &[
+                "-e".as_ref(), "on run argv".as_ref(),
+                "-e".as_ref(), "tell application \"Finder\" to open information window of (POSIX file (item 1 of argv) as alias)".as_ref(),
+                "-e".as_ref(), "tell application \"Finder\" to activate".as_ref(),
+                "-e".as_ref(), "end run".as_ref(),
+                p,
+            ]),
+            MenuAction::QuickLook => run("qlmanage", &["-p".as_ref(), p]),
+            MenuAction::Copy | MenuAction::CopyPath => {
+                let obj = if matches!(act, MenuAction::Copy) { url } else { nsstring(&path.to_string_lossy()) };
+                let pb = send0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
+                send0(pb, sel(c"clearContents"));
+                send1(pb, sel(c"writeObjects:"), send1(cls(c"NSArray"), sel(c"arrayWithObject:"), obj));
+            }
+            MenuAction::Share => {
+                // Anchor the share picker where the menu was opened.
+                let win = send0(send0(cls(c"NSApplication"), sel(c"sharedApplication")), sel(c"keyWindow"));
+                let view = send0(win, sel(c"contentView"));
+                if !view.is_null() {
+                    let from_screen: unsafe extern "C" fn(Id, Sel, NSPoint) -> NSPoint = msg_fn();
+                    let to_view: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint = msg_fn();
+                    let origin = to_view(view, sel(c"convertPoint:fromView:"), from_screen(win, sel(c"convertPointFromScreen:"), at), null_mut());
+                    let items = send1(cls(c"NSArray"), sel(c"arrayWithObject:"), url);
+                    // Owned (+1) and never released: the picker must outlive this call.
+                    let picker = send1(send0(cls(c"NSSharingServicePicker"), sel(c"alloc")), sel(c"initWithItems:"), items);
+                    let show: unsafe extern "C" fn(Id, Sel, NSRect, Id, usize) = msg_fn();
+                    let rect = NSRect { origin, size: NSPoint { x: 1.0, y: 1.0 } };
+                    show(picker, sel(c"showRelativeToRect:ofView:preferredEdge:"), rect, view, 1); // NSRectEdgeMinY
+                }
+            }
+            MenuAction::Reveal => reveal_in_finder(path),
+        }
+    }
+    false
+}
+
+fn file_url(path: &Path) -> crate::objc_ffi::Id {
+    use crate::objc_ffi::*;
+    unsafe {
+        let cls = objc_getClass(c"NSURL".as_ptr());
+        send1(cls, sel_registerName(c"fileURLWithPath:".as_ptr()), nsstring(&path.to_string_lossy()))
+    }
+}
+
+fn move_to_trash(path: &Path) -> std::io::Result<()> {
+    use crate::objc_ffi::*;
+    unsafe {
+        let fm = send0(objc_getClass(c"NSFileManager".as_ptr()), sel_registerName(c"defaultManager".as_ptr()));
+        let trash: unsafe extern "C" fn(Id, Sel, Id, *mut Id, *mut Id) -> bool = msg_fn();
+        let mut err: Id = std::ptr::null_mut();
+        let sel = sel_registerName(c"trashItemAtURL:resultingItemURL:error:".as_ptr());
+        if trash(fm, sel, file_url(path), std::ptr::null_mut(), &mut err) {
+            return Ok(());
+        }
+        let desc = send0(err, sel_registerName(c"localizedDescription".as_ptr()));
+        let msg = send0(desc, sel_registerName(c"UTF8String".as_ptr())) as *const i8;
+        let msg = if msg.is_null() { "trash failed".into() } else { std::ffi::CStr::from_ptr(msg).to_string_lossy() };
+        Err(std::io::Error::other(msg.into_owned()))
     }
 }
 

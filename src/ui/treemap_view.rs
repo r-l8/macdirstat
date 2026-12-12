@@ -28,6 +28,7 @@ pub fn show(
     ui: &mut egui::Ui,
     tree: &mut FileTree,
     selected: &mut Option<TreePath>,
+    context_menu: &mut bool,
     color_map: &ColorMap,
     cached_layout_rect: &mut Option<Rect>,
     treemap_texture: &mut Option<TextureHandle>,
@@ -101,7 +102,7 @@ pub fn show(
     }
 
     // Handle clicks
-    if response.clicked()
+    if (response.clicked() || response.secondary_clicked())
         && let Some(pos) = response.interact_pointer_pos()
     {
         let mut path = Vec::new();
@@ -110,6 +111,7 @@ pub fn show(
         } else {
             *selected = None;
         }
+        *context_menu |= response.secondary_clicked();
     }
 
     // Hover tooltip
